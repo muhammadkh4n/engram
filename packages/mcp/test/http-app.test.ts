@@ -17,6 +17,7 @@ import { TST_ITEM_ID, stubRecallDeps } from './recall-fixtures.js'
 const TOKEN = 'test-bearer-token'
 const CAPTURE_TOKEN = 'test-capture-token-0123456789abcdef'
 const DOCUMENTS_TOKEN = 'test-documents-token-0123456789abcdef'
+const CONNECTOR_TOKEN = 'test-connector-token-0123456789abcdef'
 const BODY_CAP = 2048
 const EVENTS_BODY_CAP = 4096
 const DOCUMENTS_BODY_CAP = 4096
@@ -48,6 +49,7 @@ interface Harness {
 interface ServerOptions {
   captureToken?: string | null
   documentsToken?: string | null
+  connectorToken?: string | null
   ready?: () => ProjectRegistry | null
   status?: () => SecretRegistryStatus
   recallDeps?: () => Promise<RecallDeps>
@@ -57,8 +59,9 @@ interface ServerOptions {
 async function startServer(opts: ServerOptions = {}): Promise<Harness> {
   const captureToken = opts.captureToken === undefined ? CAPTURE_TOKEN : opts.captureToken
   const documentsToken = opts.documentsToken === undefined ? DOCUMENTS_TOKEN : opts.documentsToken
+  const connectorToken = opts.connectorToken === undefined ? CONNECTOR_TOKEN : opts.connectorToken
   const config: HttpConfig = {
-    port: 0, host: '127.0.0.1', bearerToken: TOKEN, captureToken, documentsToken, allowedHosts: null,
+    port: 0, host: '127.0.0.1', bearerToken: TOKEN, captureToken, documentsToken, connectorToken, allowedHosts: null,
   }
   const mcp = vi.fn(async (_req: http.IncomingMessage, res: http.ServerResponse) => {
     res.writeHead(200, { 'content-type': 'application/json' })
@@ -233,7 +236,7 @@ describe('POST /capture', () => {
 
   it('answers a failed body read with a retryable capture outcome, not a JSON-RPC body', async () => {
     const config: HttpConfig = { port: 0, host: '127.0.0.1', bearerToken: TOKEN, captureToken: null, documentsToken: null,
-      allowedHosts: null }
+      connectorToken: null, allowedHosts: null }
     const capture: CaptureRouteDeps = { captureModel: 'test-chat-model', captureDeps: vi.fn() }
     const logError = vi.fn()
     const listener = createRequestListener(config, { mcp: vi.fn(), capture, logError })
@@ -377,6 +380,50 @@ describe('other routes', () => {
     expect(h.mcp).not.toHaveBeenCalled()
     expect(h.captureDeps).not.toHaveBeenCalled()
     expect(h.ingestEvents).not.toHaveBeenCalled()
+  })
+
+  it('accepts the connector token on /mcp', async () => {
+    const res = await post(`${h.url}/mcp`, '{}', { authorization: `Bearer ${CONNECTOR_TOKEN}` })
+    expect(res.status).toBe(200)
+    expect(h.mcp).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses the connector token on /capture, /capture/events and /documents/sync', async () => {
+    const auth = { authorization: `Bearer ${CONNECTOR_TOKEN}` }
+    expect((await post(`${h.url}/capture`, '{}', auth)).status).toBe(401)
+    expect((await post(`${h.url}/capture/events`, '{}', auth)).status).toBe(401)
+    expect((await post(`${h.url}/documents/sync`, '{}', auth)).status).toBe(401)
+    expect(h.captureDeps).not.toHaveBeenCalled()
+    expect(h.ingestEvents).not.toHaveBeenCalled()
+    expect(h.syncDocumentNote).not.toHaveBeenCalled()
+  })
+
+  it('keeps BEARER_TOKEN working on /mcp while a connector token is set', async () => {
+    expect((await post(`${h.url}/mcp`, '{}')).status).toBe(200)
+    expect(h.mcp).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers 401 to a wrong connector token and 405 to a connector GET on /mcp', async () => {
+    expect((await post(`${h.url}/mcp`, '{}', { authorization: `Bearer ${CONNECTOR_TOKEN}x` })).status).toBe(401)
+    const get = await fetch(`${h.url}/mcp`, { headers: { authorization: `Bearer ${CONNECTOR_TOKEN}` } })
+    expect(get.status).toBe(405)
+    expect(h.mcp).not.toHaveBeenCalled()
+  })
+
+  it('opens /mcp with a query string but no other path form for the connector token', async () => {
+    const auth = { authorization: `Bearer ${CONNECTOR_TOKEN}` }
+    expect((await post(`${h.url}/mcp?x=1`, '{}', auth)).status).toBe(200)
+    expect((await post(`${h.url}/mcp/`, '{}', auth)).status).toBe(404)
+    expect((await post(`${h.url}/%6dcp`, '{}', auth)).status).toBe(404)
+    expect(h.mcp).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses every token but BEARER_TOKEN on /mcp while the connector token is unset', async () => {
+    await h.close()
+    h = await startServer({ connectorToken: null })
+    expect((await post(`${h.url}/mcp`, '{}', { authorization: `Bearer ${CONNECTOR_TOKEN}` })).status).toBe(401)
+    expect((await post(`${h.url}/mcp`, '{}')).status).toBe(200)
+    expect(h.mcp).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -545,6 +592,7 @@ describe('POST /recall', () => {
     expect(none.status).toBe(401)
     expect((await post(`${h.url}/recall`, body, { authorization: `Bearer ${CAPTURE_TOKEN}` })).status).toBe(401)
     expect((await post(`${h.url}/recall`, body, { authorization: `Bearer ${DOCUMENTS_TOKEN}` })).status).toBe(401)
+    expect((await post(`${h.url}/recall`, body, { authorization: `Bearer ${CONNECTOR_TOKEN}` })).status).toBe(401)
     expect(h.recordLine).not.toHaveBeenCalled()
   })
 
@@ -692,6 +740,7 @@ describe('POST /candidates', () => {
     expect(none.status).toBe(401)
     expect((await post(`${h.url}/candidates`, body, { authorization: `Bearer ${CAPTURE_TOKEN}` })).status).toBe(401)
     expect((await post(`${h.url}/candidates`, body, { authorization: `Bearer ${DOCUMENTS_TOKEN}` })).status).toBe(401)
+    expect((await post(`${h.url}/candidates`, body, { authorization: `Bearer ${CONNECTOR_TOKEN}` })).status).toBe(401)
     expect(h.reviewCandidates).not.toHaveBeenCalled()
   })
 
@@ -769,6 +818,30 @@ describe('loadHttpConfig', () => {
     expect(() => loadHttpConfig({ BEARER_TOKEN: 't', ENGRAM_CAPTURE_TOKEN: shared, ENGRAM_DOCUMENTS_TOKEN: shared })).toThrow(
       /ENGRAM_DOCUMENTS_TOKEN must differ/,
     )
+  })
+
+  it('leaves the connector token null when ENGRAM_CONNECTOR_TOKEN is unset', () => {
+    expect(loadHttpConfig({ BEARER_TOKEN: 't' }).connectorToken).toBeNull()
+  })
+
+  it('reads a connector token of 32 or more characters', () => {
+    const token = 'k'.repeat(32)
+    expect(loadHttpConfig({ BEARER_TOKEN: 't', ENGRAM_CONNECTOR_TOKEN: token }).connectorToken).toBe(token)
+  })
+
+  it('refuses a 31-char connector token and one equal to any other token', () => {
+    expect(() => loadHttpConfig({ BEARER_TOKEN: 't', ENGRAM_CONNECTOR_TOKEN: 'k'.repeat(31) })).toThrow(
+      /ENGRAM_CONNECTOR_TOKEN must be at least 32 characters/,
+    )
+    expect(() => loadHttpConfig({ BEARER_TOKEN: 't', ENGRAM_CONNECTOR_TOKEN: `${'k'.repeat(40)}\n` })).toThrow(
+      /ENGRAM_CONNECTOR_TOKEN must not start or end with whitespace/,
+    )
+    expect(() => loadHttpConfig({ BEARER_TOKEN: 't', ENGRAM_CONNECTOR_TOKEN: ' '.repeat(40) })).toThrow(/whitespace/)
+    const shared = 's'.repeat(40)
+    for (const other of ['BEARER_TOKEN', 'ENGRAM_CAPTURE_TOKEN', 'ENGRAM_DOCUMENTS_TOKEN']) {
+      const env = { BEARER_TOKEN: 't', [other]: shared, ENGRAM_CONNECTOR_TOKEN: shared }
+      expect(() => loadHttpConfig(env), other).toThrow(/ENGRAM_CONNECTOR_TOKEN must differ/)
+    }
   })
 
   it('reads port, host and allowed hosts', () => {

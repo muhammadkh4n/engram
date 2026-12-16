@@ -27,6 +27,9 @@
  *                           neither BEARER_TOKEN nor ENGRAM_CAPTURE_TOKEN). When set,
  *                           ENGRAM_PROJECT_REGISTRY_FILE, ENGRAM_SECRET_SOURCES_FILE,
  *                           SUPABASE_URL and SUPABASE_KEY are required too.
+ *   ENGRAM_CONNECTOR_TOKEN — a second token accepted on /mcp only, for a client
+ *                           outside the tailnet (at least 32 chars, equal to none
+ *                           of the other three tokens).
  */
 
 import { exitWhenFlushed } from './cli-exit.js'
