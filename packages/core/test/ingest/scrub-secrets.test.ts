@@ -570,6 +570,19 @@ describe('scrubSecrets — the process’s own credentials', () => {
       restoreRegistry = useNoRegistry()
     }
   })
+
+  it('masks a set ENGRAM_CONNECTOR_TOKEN under its variable name', async () => {
+    const value = randomToken(40)
+    try {
+      vi.stubEnv('ENGRAM_CONNECTOR_TOKEN', value)
+      resetDefaultSecretRegistry()
+      expect((await scrubSecrets(`token ${value} here`)).text).toBe('token [REDACTED:ENGRAM_CONNECTOR_TOKEN] here')
+    } finally {
+      vi.unstubAllEnvs()
+      restoreRegistry()
+      restoreRegistry = useNoRegistry()
+    }
+  })
 })
 
 describe('scrubSecrets — OpenPGP private-key blocks', () => {

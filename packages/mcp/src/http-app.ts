@@ -5,8 +5,8 @@
  *
  * Routes:
  *   GET  /health, /healthz — liveness, no auth
- *   POST /mcp              — MCP Streamable HTTP, BEARER_TOKEN auth; any other
- *                            method 405
+ *   POST /mcp              — MCP Streamable HTTP, BEARER_TOKEN or
+ *                            ENGRAM_CONNECTOR_TOKEN auth; any other method 405
  *   POST /capture          — the capture pipeline (hooks and CLIs), BEARER_TOKEN auth
  *   POST /recall           — recall over the typed item store, BEARER_TOKEN auth
  *   POST /candidates       — what waits for MK's review, BEARER_TOKEN auth
@@ -16,8 +16,15 @@
  *                            that token is unset
  *
  * Tokens are per route: each route accepts its own token and refuses the
- * other two, so a leaked capture or documents client token cannot read
- * memory, and no client token writes through another client's route.
+ * others, so a leaked capture or documents client token cannot read memory,
+ * and no client token writes through another client's route. The connector
+ * token is for a client outside the tailnet (a Claude connector reaching
+ * /mcp through the public proxy). It opens the /mcp route only, so it is
+ * revoked without touching the laptop's BEARER_TOKEN and never reaches the
+ * capture pipeline or /candidates. It is not a narrower credential inside
+ * /mcp: every MCP tool, the write, retire and forget tools included, answers
+ * it as it answers BEARER_TOKEN, and the connector's own tool permissions are
+ * what limit a cloud session.
  */
 
 import type http from 'node:http'
@@ -65,6 +72,9 @@ export const CAPTURE_TOKEN_MIN_CHARS = 32
 /** The shortest ENGRAM_DOCUMENTS_TOKEN accepted. */
 export const DOCUMENTS_TOKEN_MIN_CHARS = 32
 
+/** The shortest ENGRAM_CONNECTOR_TOKEN accepted. */
+export const CONNECTOR_TOKEN_MIN_CHARS = 32
+
 export interface HttpConfig {
   port: number
   host: string
@@ -73,6 +83,8 @@ export interface HttpConfig {
   captureToken: string | null
   /** ENGRAM_DOCUMENTS_TOKEN; null leaves /documents/sync answering 503. */
   documentsToken: string | null
+  /** ENGRAM_CONNECTOR_TOKEN; a second token for /mcp alone. Null: /mcp takes BEARER_TOKEN only. */
+  connectorToken: string | null
   allowedHosts: ReadonlySet<string> | null
 }
 
@@ -121,7 +133,18 @@ export function loadHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpConfig
   if (documentsToken !== null && (documentsToken === bearerToken || documentsToken === captureToken)) {
     throw new Error('ENGRAM_DOCUMENTS_TOKEN must differ from BEARER_TOKEN and ENGRAM_CAPTURE_TOKEN')
   }
-  return { port, host, bearerToken, captureToken, documentsToken, allowedHosts }
+  const connectorToken = env['ENGRAM_CONNECTOR_TOKEN'] || null
+  // checkAuth trims the header's token, so a padded value could never match.
+  if (connectorToken !== null && connectorToken !== connectorToken.trim()) {
+    throw new Error('ENGRAM_CONNECTOR_TOKEN must not start or end with whitespace')
+  }
+  if (connectorToken !== null && connectorToken.length < CONNECTOR_TOKEN_MIN_CHARS) {
+    throw new Error(`ENGRAM_CONNECTOR_TOKEN must be at least ${CONNECTOR_TOKEN_MIN_CHARS} characters`)
+  }
+  if (connectorToken !== null && [bearerToken, captureToken, documentsToken].includes(connectorToken)) {
+    throw new Error('ENGRAM_CONNECTOR_TOKEN must differ from BEARER_TOKEN, ENGRAM_CAPTURE_TOKEN and ENGRAM_DOCUMENTS_TOKEN')
+  }
+  return { port, host, bearerToken, captureToken, documentsToken, connectorToken, allowedHosts }
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -475,7 +498,8 @@ async function route(
     return
   }
 
-  if (!checkAuth(req, config.bearerToken)) {
+  const isConnectorOnMcp = path === '/mcp' && config.connectorToken !== null && checkAuth(req, config.connectorToken)
+  if (!isConnectorOnMcp && !checkAuth(req, config.bearerToken)) {
     req.resume()
     res.writeHead(401, {
       'content-type': 'text/plain',
