@@ -134,9 +134,22 @@ export function gateWindow(
   const rejected: ExtractionRejection[] = [...parsed.rejected]
   const seen = new Set<string>()
 
+  // A statement stored without its question gives way to a duplicate of it
+  // that kept its question, wherever that duplicate sits in the reply.
+  const gatedStatements = parsed.statements.map((proposal) => ({
+    proposal,
+    verdict: gateStatement(window, aliases, proposal, options),
+  }))
+  const withQuestion = new Set(
+    gatedStatements.flatMap(({ verdict }) =>
+      verdict.ok && !verdict.value.questionDropped ? [duplicateKey('statement', verdict.value.content)] : [],
+    ),
+  )
   const statements: GatedStatement[] = []
-  for (const proposal of parsed.statements) {
-    const verdict = withDuplicates(seen, 'statement', gateStatement(window, aliases, proposal, options))
+  for (const { proposal, verdict: gated } of gatedStatements) {
+    const yields =
+      gated.ok && gated.value.questionDropped && withQuestion.has(duplicateKey('statement', gated.value.content))
+    const verdict: Verdict<GatedStatement> = yields ? reject('duplicate') : withDuplicates(seen, 'statement', gated)
     if (verdict.ok) statements.push(verdict.value)
     else rejected.push({ item: 'statement', index: proposal.index, rule: verdict.rule })
   }
@@ -424,13 +437,17 @@ function resolveSubject(
  * accepted item of the same class in this reply is a duplicate. Class is part
  * of the key because it is part of an item's event key.
  */
+function duplicateKey(side: 'statement' | 'observation', content: string): string {
+  return `${side}\u0000${normalizeQuote(content)}`
+}
+
 function withDuplicates<T extends { content: string }>(
   seen: Set<string>,
   side: 'statement' | 'observation',
   verdict: Verdict<T>,
 ): Verdict<T> {
   if (!verdict.ok) return verdict
-  const key = `${side}\u0000${normalizeQuote(verdict.value.content)}`
+  const key = duplicateKey(side, verdict.value.content)
   if (seen.has(key)) return reject('duplicate')
   seen.add(key)
   return verdict

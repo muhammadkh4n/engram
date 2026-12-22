@@ -52,6 +52,8 @@ describe('findSpan', () => {
 
   it('returns the first match', () => {
     expect(findSpan('go, go now', 'go')).toEqual({ start: 0, end: 2 })
+    expect(findSpan('go \u{1F680} now', 'go \uD83D')).toEqual({ start: 0, end: 5 })
+    expect(findSpan('\u{1F680} go', '\uDE80 go')).toEqual({ start: 0, end: 5 })
   })
 
   it('returns null for a quote that is absent or empty', () => {
@@ -88,6 +90,27 @@ describe('spanIgnoringEmphasis', () => {
     const span = spanIgnoringEmphasis('see **\u{1F600} Store:** x \u{1F680}?', '\u{1F600} Store: x \u{1F680}')
     expect(span).toBe('**\u{1F600} Store:** x \u{1F680}')
     expect(span!.isWellFormed()).toBe(true)
+  })
+
+  it('keeps a marker with whitespace or the text edge on both sides, as a list bullet or a literal', () => {
+    const haystack = 'Choose?\n* **Postgres**\n* SQLite'
+    expect(spanIgnoringEmphasis(haystack, 'Choose? Postgres SQLite')).toBeNull()
+    expect(spanIgnoringEmphasis(haystack, 'Choose? * Postgres * SQLite')).toBe(haystack)
+    expect(spanIgnoringEmphasis('a * b and **c**', 'a b and c')).toBeNull()
+  })
+
+  it('composes a combining mark that a dropped marker separated from its base, as the quote rule does', () => {
+    expect(spanIgnoringEmphasis('**cafe**\u0301 menu?', 'caf\u00e9 menu?')).toBe('**cafe**\u0301 menu?')
+    expect(spanIgnoringEmphasis('**cafe**\u0301 menu?', 'caf\u00e9')).toBe('**cafe**\u0301')
+  })
+
+  it('never ends or starts a span inside a surrogate pair, even for a needle with a lone surrogate', () => {
+    const ended = spanIgnoringEmphasis('**go** \u{1F680} now', 'go \uD83D')
+    expect(ended).toBe('**go** \u{1F680}')
+    expect(ended!.isWellFormed()).toBe(true)
+    const started = spanIgnoringEmphasis('\u{1F680} **go**', '\uDE80 go')
+    expect(started).toBe('\u{1F680} **go**')
+    expect(started!.isWellFormed()).toBe(true)
   })
 
   it('applies the quote rule to quotes and spacing as well', () => {

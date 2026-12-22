@@ -266,6 +266,26 @@ describe('gateWindow: rules', () => {
     expect(noTurn.statements[0]).toMatchObject({ context: null, questionDropped: true })
   })
 
+  it('keeps the duplicate that carries its question over one whose question was dropped, in either order', () => {
+    const STORE: GateOptions = { unfoundQuestion: 'store_without' }
+    const dropped = stmt({ question: 'Should we drop the cache?' })
+    const found = stmt({ question: 'Should the capture route keep Postgres' })
+
+    const droppedFirst = gate(PROMPT, [dropped, found], [], STORE)
+    expect(rules(droppedFirst)).toEqual(['statement:0:duplicate'])
+    expect(droppedFirst.statements).toHaveLength(1)
+    expect(droppedFirst.statements[0]).toMatchObject({
+      index: 1,
+      context: 'Should the capture route keep Postgres',
+      questionDropped: false,
+    })
+    expect(droppedFirst.questionDropped).toBe(0)
+
+    const foundFirst = gate(PROMPT, [found, dropped], [], STORE)
+    expect(rules(foundFirst)).toEqual(['statement:1:duplicate'])
+    expect(foundFirst.statements[0]).toMatchObject({ index: 0, questionDropped: false })
+  })
+
   it('drops only the question: a quote MK never said is still rejected, and a found question is still stored', () => {
     const STORE: GateOptions = { unfoundQuestion: 'store_without' }
     const result = gate(
