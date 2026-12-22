@@ -12,7 +12,7 @@
  * correct.
  */
 import { normalizeQuote, quoteOccursIn } from '../items/quote.js'
-import { exactSpan } from './normalize.js'
+import { exactSpan, spanIgnoringEmphasis } from './normalize.js'
 import { labelKey, normalizeLabel } from './subjects.js'
 import type {
   ExtractionRejection,
@@ -53,6 +53,8 @@ export interface GatedStatement {
   content: string
   /** The exact characters of the question MK answered, or null. */
   context: string | null
+  /** The question was found only with markdown emphasis set aside. */
+  questionMarkdownMatched: boolean
   kind: StatementKind
   standing: boolean
   /** The scope after downgrades; it decides the three columns below. */
@@ -94,6 +96,7 @@ export interface GateResult {
   rejected: ExtractionRejection[]
   scopeDowngraded: number
   validAtClamped: number
+  questionMarkdownMatched: number
 }
 
 type Verdict<T> = { ok: true; value: T } | { ok: false; rule: RejectionRule }
@@ -133,6 +136,7 @@ export function gateWindow(
     rejected: rejected.sort(byItemThenIndex),
     scopeDowngraded: statements.filter((s) => s.scopeDowngraded).length,
     validAtClamped: observations.filter((o) => o.validAtClamped).length,
+    questionMarkdownMatched: statements.filter((s) => s.questionMarkdownMatched).length,
   }
 }
 
@@ -153,8 +157,8 @@ function gateStatement(
     return reject('unknown_id')
   }
   if (!quoteOccursIn(p.quote, utterance.content)) return reject('quote_not_found')
-  const context = p.question === null ? null : questionSpan(window, p.question)
-  if (context === undefined) return reject('question_not_found')
+  const question = p.question === null ? null : questionSpan(window, p.question)
+  if (question === undefined) return reject('question_not_found')
   if (!subjectLabelValid(p.subject)) return reject('bad_subject')
 
   const columns = statementColumns(window, p.scope)
@@ -162,7 +166,8 @@ function gateStatement(
     index: p.index,
     utteranceId: utterance.id,
     content: exactSpan(utterance.content, p.quote),
-    context,
+    context: question?.text ?? null,
+    questionMarkdownMatched: question?.ignoringEmphasis ?? false,
     kind: p.kind,
     standing: p.standing,
     ...columns,
@@ -180,15 +185,29 @@ function gateStatement(
  * The exact characters of the question MK answered, or undefined when it is
  * not there: inside one of the window's assistant turns for a prompt, inside
  * one dialog question for a dialog answer.
+ *
+ * Models copy a question out of a turn's markdown without its emphasis
+ * (`**Table names:**` becomes `Table names:`), so a question the quote rule
+ * misses is looked for again with emphasis set aside. The quote rule goes
+ * first, so a question it finds keeps the span it always had; either way the
+ * stored text is the turn's own, never the model's rewrite.
  */
-function questionSpan(window: ExtractionWindow, question: string): string | undefined {
+function questionSpan(
+  window: ExtractionWindow,
+  question: string,
+): { text: string; ignoringEmphasis: boolean } | undefined {
   const utterance = window.utterance
   const haystacks =
     utterance?.kind === 'user_answer'
       ? (utterance.dialog?.questions ?? []).map((q) => q.question)
       : window.turns.map((t) => t.content)
-  const haystack = haystacks.find((text) => quoteOccursIn(question, text))
-  return haystack === undefined ? undefined : exactSpan(haystack, question)
+  const exact = haystacks.find((text) => quoteOccursIn(question, text))
+  if (exact !== undefined) return { text: exactSpan(exact, question), ignoringEmphasis: false }
+  for (const text of haystacks) {
+    const span = spanIgnoringEmphasis(text, question)
+    if (span !== null) return { text: span, ignoringEmphasis: true }
+  }
+  return undefined
 }
 
 /**

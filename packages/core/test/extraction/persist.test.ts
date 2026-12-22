@@ -269,6 +269,7 @@ describe('buildCommitPayload', () => {
       retractions_unresolved: 0,
       scope_downgraded: 0,
       valid_at_clamped: 0,
+      question_markdown_matched: 0,
     })
   })
 })

@@ -38,6 +38,7 @@ const SCENARIOS = [
   '05-short-reply-to-prompt',
   '06-standing-rule',
   '07-evidenced-observation',
+  '08-markdown-question',
 ] as const
 type ScenarioName = (typeof SCENARIOS)[number]
 
@@ -154,6 +155,23 @@ describe('recorded extraction replies', () => {
 
     expect(result.rejected).toEqual([{ item: 'statement', index: 0, rule: 'question_not_found' }])
     expect(payload.items).toEqual([])
+    expect(payload.stats).toMatchObject({ question_markdown_matched: 0 })
+  })
+
+  it('stores a question the reply copied without its markdown, in the turn\'s own characters', async () => {
+    const { result, payload } = await run('08-markdown-question')
+
+    expect(result.rejected).toEqual([])
+    expect(payload.items).toHaveLength(1)
+    expect(payload.items[0]).toMatchObject({
+      class: 'mk_statement',
+      content: 'snake case',
+      context: '**Table names:** snake_case `order_lines`, or PascalCase like the `Widget*` tables?',
+    })
+    expect(payload.stats).toMatchObject({
+      statements: { proposed: 1, stored: 1, rejected: 0 },
+      question_markdown_matched: 1,
+    })
   })
 
   it('rejects an observation that puts a decision in "we"', async () => {

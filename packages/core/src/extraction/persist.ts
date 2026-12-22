@@ -198,6 +198,7 @@ function gateStats(gated: GateResult): Record<string, unknown> {
     rejected: gated.rejected.map((r) => ({ item: r.item, index: r.index, rule: r.rule })),
     scope_downgraded: gated.scopeDowngraded,
     valid_at_clamped: gated.validAtClamped,
+    question_markdown_matched: gated.questionMarkdownMatched,
   }
 }
 

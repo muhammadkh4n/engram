@@ -219,6 +219,35 @@ describe('gateWindow: rules', () => {
     )
   })
 
+  it('accepts a question copied without its markdown emphasis and stores the turn\'s own characters', () => {
+    const raw = {
+      ...PROMPT,
+      turns: [{ ...TURN, content: 'Two choices:\n1. **Store:** Postgres only, or `SQLite` as a fallback?\n2. **Cache:** none?' }],
+    }
+    const result = gate(raw, [stmt({ question: 'Store: Postgres only, or SQLite as a fallback?' })])
+    expect(rules(result)).toEqual([])
+    expect(result.statements[0]).toMatchObject({
+      context: '**Store:** Postgres only, or `SQLite` as a fallback?',
+      questionMarkdownMatched: true,
+    })
+    expect(result.questionMarkdownMatched).toBe(1)
+  })
+
+  it('prefers the exact question over one that matches only without markdown', () => {
+    const raw = { ...PROMPT, turns: [{ ...TURN, content: 'Name it snake_case_table?\nName it snakecasetable?' }] }
+    const result = gate(raw, [stmt({ question: 'Name it snakecasetable?' })])
+    expect(result.statements[0]).toMatchObject({ context: 'Name it snakecasetable?', questionMarkdownMatched: false })
+    expect(result.questionMarkdownMatched).toBe(0)
+  })
+
+  it('still rejects a reworded question when markdown is set aside', () => {
+    const raw = { ...PROMPT, turns: [{ ...TURN, content: '**Should** the capture route keep `Postgres`?' }] }
+    expect(rules(gate(raw, [stmt({ question: 'Should the capture route keep Postgres only?' })]))).toEqual([
+      'statement:0:question_not_found',
+    ])
+    expect(rules(gate(raw, [stmt({ question: '** `` __' })]))).toEqual(['statement:0:question_not_found'])
+  })
+
   it('rejects a new subject label shorter than 2 or longer than 80 characters after trimming', () => {
     const result = gate(
       PROMPT,
@@ -464,6 +493,7 @@ describe('gateWindow: resolved references', () => {
       rejected: [],
       scopeDowngraded: 0,
       validAtClamped: 0,
+      questionMarkdownMatched: 0,
     })
   })
 })

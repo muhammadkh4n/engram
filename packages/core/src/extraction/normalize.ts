@@ -28,12 +28,17 @@ export interface TextSpan {
   end: number
 }
 
-export function normalizeWithMap(text: string): NormalizedText {
+/**
+ * `skip` drops matching characters before the quote rule sees them, so a
+ * dropped character between two spaces still leaves one space.
+ */
+export function normalizeWithMap(text: string, skip?: RegExp): NormalizedText {
   const chars: string[] = []
   const map: number[] = []
   let inWhitespace = false
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!
+    if (skip?.test(ch)) continue
     if (WHITESPACE.test(ch)) {
       if (!inWhitespace) {
         chars.push(' ')
@@ -64,6 +69,34 @@ export function findSpan(haystack: string, needle: string): TextSpan | null {
   const at = norm.indexOf(target)
   if (at < 0) return null
   return { start: map[at]!, end: map[at + target.length - 1]! + 1 }
+}
+
+/** Markdown emphasis characters: bold and italic, code spans, strikethrough. */
+const EMPHASIS = /[*_`~]/
+const EMPHASIS_ALL = /[*_`~]/g
+
+/**
+ * The characters to store for `needle` found in `haystack` once markdown
+ * emphasis is set aside on both sides, then the quote rule applied; null when
+ * it is not there or holds nothing but emphasis. The span is widened over
+ * emphasis characters touching either edge, so `**Store:** x` is stored with
+ * both markers. A haystack that is not NFC has no index map, so the model's
+ * string is stored, as `exactSpan` does.
+ */
+export function spanIgnoringEmphasis(haystack: string, needle: string): string | null {
+  const target = normalizeQuote(needle.replace(EMPHASIS_ALL, ''))
+  if (target === '') return null
+  if (!isNfc(haystack)) {
+    return normalizeQuote(haystack.replace(EMPHASIS_ALL, '')).includes(target) ? needle : null
+  }
+  const { norm, map } = normalizeWithMap(haystack, EMPHASIS)
+  const at = norm.indexOf(target)
+  if (at < 0) return null
+  let start = map[at]!
+  let end = map[at + target.length - 1]! + 1
+  while (start > 0 && EMPHASIS.test(haystack[start - 1]!)) start--
+  while (end < haystack.length && EMPHASIS.test(haystack[end]!)) end++
+  return haystack.slice(start, end)
 }
 
 export function isNfc(text: string): boolean {
