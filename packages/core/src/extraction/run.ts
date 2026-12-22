@@ -196,7 +196,7 @@ export async function extractWindow(window: ExtractionWindow, deps: ExtractWindo
   if (!parsed.ok) {
     throw new ExtractionReplyError('parse', `the reply is not the extraction reply object: ${parsed.reason}`, call)
   }
-  return { ...gateWindow(window, parsed), call }
+  return { ...gateWindow(window, parsed, { unfoundQuestion: 'store_without' }), call }
 }
 
 export interface DecisionCallResult {

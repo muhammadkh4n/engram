@@ -12,7 +12,7 @@
  * correct.
  */
 import { normalizeQuote, quoteOccursIn } from '../items/quote.js'
-import { exactSpan } from './normalize.js'
+import { exactSpan, spanIgnoringEmphasis } from './normalize.js'
 import { labelKey, normalizeLabel } from './subjects.js'
 import type {
   ExtractionRejection,
@@ -53,6 +53,10 @@ export interface GatedStatement {
   content: string
   /** The exact characters of the question MK answered, or null. */
   context: string | null
+  /** The question was found only with markdown emphasis set aside. */
+  questionMarkdownMatched: boolean
+  /** The model cited a question the window does not hold, so none is stored. */
+  questionDropped: boolean
   kind: StatementKind
   standing: boolean
   /** The scope after downgrades; it decides the three columns below. */
@@ -94,6 +98,22 @@ export interface GateResult {
   rejected: ExtractionRejection[]
   scopeDowngraded: number
   validAtClamped: number
+  questionMarkdownMatched: number
+  questionDropped: number
+}
+
+/**
+ * What the gate does with a statement whose cited question is not in the
+ * window. `reject` refuses it as `question_not_found`, so a caller that can ask
+ * again gets the chance to cite the question exactly. `store_without` keeps
+ * MK's quote, which the gate has already found word for word, and stores no
+ * question: the model's rewording is never stored, and an extraction run cannot
+ * ask again, so refusing would lose MK's words.
+ */
+export type UnfoundQuestion = 'reject' | 'store_without'
+
+export interface GateOptions {
+  unfoundQuestion: UnfoundQuestion
 }
 
 type Verdict<T> = { ok: true; value: T } | { ok: false; rule: RejectionRule }
@@ -108,14 +128,28 @@ interface Aliases {
 export function gateWindow(
   window: ExtractionWindow,
   parsed: Extract<ParsedReply, { ok: true }>,
+  options: GateOptions,
 ): GateResult {
   const aliases = aliasesOf(window)
   const rejected: ExtractionRejection[] = [...parsed.rejected]
   const seen = new Set<string>()
 
+  // A statement stored without its question gives way to a duplicate of it
+  // that kept its question, wherever that duplicate sits in the reply.
+  const gatedStatements = parsed.statements.map((proposal) => ({
+    proposal,
+    verdict: gateStatement(window, aliases, proposal, options),
+  }))
+  const withQuestion = new Set(
+    gatedStatements.flatMap(({ verdict }) =>
+      verdict.ok && !verdict.value.questionDropped ? [duplicateKey('statement', verdict.value.content)] : [],
+    ),
+  )
   const statements: GatedStatement[] = []
-  for (const proposal of parsed.statements) {
-    const verdict = withDuplicates(seen, 'statement', gateStatement(window, aliases, proposal))
+  for (const { proposal, verdict: gated } of gatedStatements) {
+    const yields =
+      gated.ok && gated.value.questionDropped && withQuestion.has(duplicateKey('statement', gated.value.content))
+    const verdict: Verdict<GatedStatement> = yields ? reject('duplicate') : withDuplicates(seen, 'statement', gated)
     if (verdict.ok) statements.push(verdict.value)
     else rejected.push({ item: 'statement', index: proposal.index, rule: verdict.rule })
   }
@@ -133,6 +167,8 @@ export function gateWindow(
     rejected: rejected.sort(byItemThenIndex),
     scopeDowngraded: statements.filter((s) => s.scopeDowngraded).length,
     validAtClamped: observations.filter((o) => o.validAtClamped).length,
+    questionMarkdownMatched: statements.filter((s) => s.questionMarkdownMatched).length,
+    questionDropped: statements.filter((s) => s.questionDropped).length,
   }
 }
 
@@ -142,6 +178,7 @@ function gateStatement(
   window: ExtractionWindow,
   aliases: Aliases,
   p: ProposedStatement,
+  options: GateOptions,
 ): Verdict<GatedStatement> {
   if (p.index >= MAX_ITEMS_PER_SIDE) return reject('over_limit')
   const utterance = window.utterance
@@ -153,8 +190,9 @@ function gateStatement(
     return reject('unknown_id')
   }
   if (!quoteOccursIn(p.quote, utterance.content)) return reject('quote_not_found')
-  const context = p.question === null ? null : questionSpan(window, p.question)
-  if (context === undefined) return reject('question_not_found')
+  const question = p.question === null ? null : questionSpan(window, p.question)
+  const questionDropped = question === undefined && options.unfoundQuestion === 'store_without'
+  if (question === undefined && !questionDropped) return reject('question_not_found')
   if (!subjectLabelValid(p.subject)) return reject('bad_subject')
 
   const columns = statementColumns(window, p.scope)
@@ -162,7 +200,9 @@ function gateStatement(
     index: p.index,
     utteranceId: utterance.id,
     content: exactSpan(utterance.content, p.quote),
-    context,
+    context: question?.text ?? null,
+    questionMarkdownMatched: question?.ignoringEmphasis ?? false,
+    questionDropped,
     kind: p.kind,
     standing: p.standing,
     ...columns,
@@ -180,15 +220,29 @@ function gateStatement(
  * The exact characters of the question MK answered, or undefined when it is
  * not there: inside one of the window's assistant turns for a prompt, inside
  * one dialog question for a dialog answer.
+ *
+ * Models copy a question out of a turn's markdown without its emphasis
+ * (`**Table names:**` becomes `Table names:`), so a question the quote rule
+ * misses is looked for again with emphasis set aside. The quote rule goes
+ * first, so a question it finds keeps the span it always had; either way the
+ * stored text is the turn's own, never the model's rewrite.
  */
-function questionSpan(window: ExtractionWindow, question: string): string | undefined {
+function questionSpan(
+  window: ExtractionWindow,
+  question: string,
+): { text: string; ignoringEmphasis: boolean } | undefined {
   const utterance = window.utterance
   const haystacks =
     utterance?.kind === 'user_answer'
       ? (utterance.dialog?.questions ?? []).map((q) => q.question)
       : window.turns.map((t) => t.content)
-  const haystack = haystacks.find((text) => quoteOccursIn(question, text))
-  return haystack === undefined ? undefined : exactSpan(haystack, question)
+  const exact = haystacks.find((text) => quoteOccursIn(question, text))
+  if (exact !== undefined) return { text: exactSpan(exact, question), ignoringEmphasis: false }
+  for (const text of haystacks) {
+    const span = spanIgnoringEmphasis(text, question)
+    if (span !== null) return { text: span, ignoringEmphasis: true }
+  }
+  return undefined
 }
 
 /**
@@ -383,13 +437,17 @@ function resolveSubject(
  * accepted item of the same class in this reply is a duplicate. Class is part
  * of the key because it is part of an item's event key.
  */
+function duplicateKey(side: 'statement' | 'observation', content: string): string {
+  return `${side}\u0000${normalizeQuote(content)}`
+}
+
 function withDuplicates<T extends { content: string }>(
   seen: Set<string>,
   side: 'statement' | 'observation',
   verdict: Verdict<T>,
 ): Verdict<T> {
   if (!verdict.ok) return verdict
-  const key = `${side}\u0000${normalizeQuote(verdict.value.content)}`
+  const key = duplicateKey(side, verdict.value.content)
   if (seen.has(key)) return reject('duplicate')
   seen.add(key)
   return verdict

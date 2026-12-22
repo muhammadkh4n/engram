@@ -1,0 +1,59 @@
+{
+  "window": {
+    "anchor": {
+      "id": "00000000-0000-4000-8000-000000000801",
+      "kind": "user_prompt",
+      "session_id": "tst-session-1",
+      "project_id": "tst-repo",
+      "workspace_id": "tst-ws",
+      "content": "snake case",
+      "context": null,
+      "occurred_at": "2026-10-01T09:00:20Z",
+      "source": {
+        "type": "transcript",
+        "line": 3,
+        "event_key": "tst-key-801"
+      }
+    },
+    "anchor_event": {
+      "payload": {
+        "text": "snake case",
+        "transcript_line": 3
+      },
+      "plan_dirs": []
+    },
+    "turns": [
+      {
+        "id": "00000000-0000-4000-8000-000000000800",
+        "kind": "assistant_turn",
+        "session_id": "tst-session-1",
+        "project_id": "tst-repo",
+        "workspace_id": "tst-ws",
+        "content": "Two decisions are still yours:\n\n1. **Table names:** snake_case `order_lines`, or PascalCase like the `Widget*` tables?\n2. **Pushes:** feature branches only?",
+        "context": null,
+        "occurred_at": "2026-10-01T09:00:00Z",
+        "source": {
+          "type": "transcript",
+          "line": 2,
+          "tools": [],
+          "event_key": "tst-key-800"
+        },
+        "observed": false
+      }
+    ],
+    "subjects": [],
+    "statements": [],
+    "observations": [],
+    "projects": [
+      {
+        "id": "tst-ws",
+        "kind": "workspace"
+      },
+      {
+        "id": "tst-repo",
+        "kind": "project"
+      }
+    ]
+  },
+  "reply": "{\"statements\":[{\"utterance_id\":\"utt-1\",\"quote\":\"snake case\",\"question\":\"Table names: snake_case `order_lines`, or PascalCase like the `Widget*` tables?\",\"kind\":\"ruling\",\"standing\":false,\"scope\":\"project\",\"subject\":{\"new\":\"table names\"},\"applies_to\":[],\"supersedes\":[],\"restates\":[],\"corrects\":[]}],\"observations\":[]}"
+}

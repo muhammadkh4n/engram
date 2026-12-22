@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest'
 
-import { gateWindow, type GateResult } from '../../src/extraction/gate.js'
+import { gateWindow, type GateOptions, type GateResult } from '../../src/extraction/gate.js'
 import { parseReply } from '../../src/extraction/reply.js'
+import { quoteOccursIn } from '../../src/items/quote.js'
 import { buildWindow, type RawExtractionWindow, type RawWindowUtterance } from '../../src/extraction/window.js'
 
 const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -124,10 +125,15 @@ const obs = (overrides: Record<string, unknown> = {}): Record<string, unknown> =
   ...overrides,
 })
 
-function gate(raw: RawExtractionWindow, statements: unknown[] = [], observations: unknown[] = []): GateResult {
+function gate(
+  raw: RawExtractionWindow,
+  statements: unknown[] = [],
+  observations: unknown[] = [],
+  options: GateOptions = { unfoundQuestion: 'reject' },
+): GateResult {
   const parsed = parseReply(JSON.stringify({ statements, observations }))
   if (!parsed.ok) throw new Error(parsed.reason)
-  return gateWindow(buildWindow(raw), parsed)
+  return gateWindow(buildWindow(raw), parsed, options)
 }
 
 const rules = (result: GateResult): string[] => result.rejected.map((r) => `${r.item}:${r.index}:${r.rule}`)
@@ -217,6 +223,87 @@ describe('gateWindow: rules', () => {
     expect(rules(gate({ ...PROMPT, turns: [] }, [stmt({ question: 'Should the capture route keep Postgres' })]))).toEqual(
       ['statement:0:question_not_found'],
     )
+  })
+
+  it('accepts a question copied without its markdown emphasis and stores the turn\'s own characters', () => {
+    const raw = {
+      ...PROMPT,
+      turns: [{ ...TURN, content: 'Two choices:\n1. **Store:** Postgres only, or `SQLite` as a fallback?\n2. **Cache:** none?' }],
+    }
+    const result = gate(raw, [stmt({ question: 'Store: Postgres only, or SQLite as a fallback?' })])
+    expect(rules(result)).toEqual([])
+    expect(result.statements[0]).toMatchObject({
+      context: '**Store:** Postgres only, or `SQLite` as a fallback?',
+      questionMarkdownMatched: true,
+    })
+    expect(result.questionMarkdownMatched).toBe(1)
+    expect(quoteOccursIn(result.statements[0]!.context!, raw.turns[0]!.content)).toBe(true)
+  })
+
+  it('prefers the exact question over one that matches only without markdown', () => {
+    const raw = { ...PROMPT, turns: [{ ...TURN, content: 'Name it snake_case_table?\nName it snakecasetable?' }] }
+    const result = gate(raw, [stmt({ question: 'Name it snakecasetable?' })])
+    expect(result.statements[0]).toMatchObject({ context: 'Name it snakecasetable?', questionMarkdownMatched: false })
+    expect(result.questionMarkdownMatched).toBe(0)
+  })
+
+  it('still rejects a reworded question when markdown is set aside', () => {
+    const raw = { ...PROMPT, turns: [{ ...TURN, content: '**Should** the capture route keep `Postgres`?' }] }
+    expect(rules(gate(raw, [stmt({ question: 'Should the capture route keep Postgres only?' })]))).toEqual([
+      'statement:0:question_not_found',
+    ])
+    expect(rules(gate(raw, [stmt({ question: '** `` __' })]))).toEqual(['statement:0:question_not_found'])
+  })
+
+  it('stores a statement without its question when the question is not found and the caller cannot ask again', () => {
+    const STORE: GateOptions = { unfoundQuestion: 'store_without' }
+    const result = gate(PROMPT, [stmt({ question: 'Should we drop the cache?' })], [], STORE)
+    expect(rules(result)).toEqual([])
+    expect(result.statements[0]).toMatchObject({ context: null, questionDropped: true, questionMarkdownMatched: false })
+    expect(result.questionDropped).toBe(1)
+
+    const noTurn = gate({ ...PROMPT, turns: [] }, [stmt({ question: 'Should the capture route keep Postgres' })], [], STORE)
+    expect(noTurn.statements[0]).toMatchObject({ context: null, questionDropped: true })
+  })
+
+  it('keeps the duplicate that carries its question over one whose question was dropped, in either order', () => {
+    const STORE: GateOptions = { unfoundQuestion: 'store_without' }
+    const dropped = stmt({ question: 'Should we drop the cache?' })
+    const found = stmt({ question: 'Should the capture route keep Postgres' })
+
+    const droppedFirst = gate(PROMPT, [dropped, found], [], STORE)
+    expect(rules(droppedFirst)).toEqual(['statement:0:duplicate'])
+    expect(droppedFirst.statements).toHaveLength(1)
+    expect(droppedFirst.statements[0]).toMatchObject({
+      index: 1,
+      context: 'Should the capture route keep Postgres',
+      questionDropped: false,
+    })
+    expect(droppedFirst.questionDropped).toBe(0)
+
+    const foundFirst = gate(PROMPT, [found, dropped], [], STORE)
+    expect(rules(foundFirst)).toEqual(['statement:1:duplicate'])
+    expect(foundFirst.statements[0]).toMatchObject({ index: 0, questionDropped: false })
+  })
+
+  it('drops only the question: a quote MK never said is still rejected, and a found question is still stored', () => {
+    const STORE: GateOptions = { unfoundQuestion: 'store_without' }
+    const result = gate(
+      PROMPT,
+      [
+        stmt({ quote: 'use Postgres for the capture route', question: 'Should we drop the cache?' }),
+        stmt({ question: 'Should the capture route keep Postgres' }),
+      ],
+      [],
+      STORE,
+    )
+    expect(rules(result)).toEqual(['statement:0:quote_not_found'])
+    expect(result.statements[0]).toMatchObject({
+      index: 1,
+      context: 'Should the capture route keep Postgres',
+      questionDropped: false,
+    })
+    expect(result.questionDropped).toBe(0)
   })
 
   it('rejects a new subject label shorter than 2 or longer than 80 characters after trimming', () => {
@@ -464,6 +551,8 @@ describe('gateWindow: resolved references', () => {
       rejected: [],
       scopeDowngraded: 0,
       validAtClamped: 0,
+      questionMarkdownMatched: 0,
+      questionDropped: 0,
     })
   })
 })

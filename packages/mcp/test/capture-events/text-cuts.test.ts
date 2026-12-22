@@ -120,7 +120,12 @@ const ALLOWED: readonly Allowed[] = [
   {
     file: 'packages/core/src/extraction/normalize.ts',
     line: 'haystack.slice(span.start, span.end)',
-    reason: "the span's ends are the haystack positions of a whole quote's first and last units, so a well-formed quote only matches on character boundaries",
+    reason: "findSpan's wholeChars moves both ends of the span off the middle of a surrogate pair, even for a needle with a lone surrogate at either end",
+  },
+  {
+    file: 'packages/core/src/extraction/normalize.ts',
+    line: 'return text.slice(start, end)',
+    reason: 'wholeChars moves both ends off the middle of a surrogate pair, and widening then steps only over single-unit emphasis markers and combining marks',
   },
   {
     file: 'packages/core/src/extraction/run.ts',

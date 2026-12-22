@@ -417,7 +417,7 @@ async function gateStatement(
     ],
     observations: [],
     rejected: [],
-  })
+  }, { unfoundQuestion: 'reject' })
   return result.statements[0] ?? { error: gateMessage(result.rejected[0]?.rule) }
 }
 
