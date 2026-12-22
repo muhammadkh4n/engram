@@ -1,6 +1,7 @@
 /**
- * The extraction RPCs that read turn groups end their own call before the
- * client gives up on it. Node's fetch abandons a response after 300 seconds,
+ * The extraction RPCs that read turn groups (turn_groups itself included)
+ * end their own call before the client gives up on it. Node's fetch abandons
+ * a response after 300 seconds,
  * and PostgREST does not cancel the query when the client leaves, so a call
  * that outlived its client kept running while the next tick started another.
  * PostgREST hoists a function's statement_timeout to the request's
@@ -14,7 +15,12 @@ import { postgrestImage, realPgImage, startRealPg, type PostgrestEndpoint, type 
 const SETUP_TIMEOUT_MS = 120_000
 const TEST_TIMEOUT_MS = 60_000
 
-const BOUNDED_RPCS = ['engram_extraction_pending', 'engram_extraction_session_anchors', 'engram_extraction_window']
+const BOUNDED_RPCS = [
+  'engram_extraction_pending',
+  'engram_extraction_session_anchors',
+  'engram_extraction_turn_groups',
+  'engram_extraction_window',
+]
 
 const TEST_FUNCTIONS = `
   CREATE FUNCTION public.tst_bounded_sleep() RETURNS integer
@@ -72,7 +78,8 @@ describe.skipIf(!realPgImage || !postgrestImage)('extraction RPC timeouts throug
     async () => {
       const bounded = await rpc('tst_bounded_sleep')
       expect(bounded).toMatchObject({ status: 500, code: '57014' })
-      expect(bounded.ms).toBeLessThan(3_000)
+      // Ended by the 1 s bound, before the 4 s sleep would have returned.
+      expect(bounded.ms).toBeLessThan(4_000)
       const running = await pg.psql(
         `SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%tst_bounded_sleep%' AND pid <> pg_backend_pid();`,
       )

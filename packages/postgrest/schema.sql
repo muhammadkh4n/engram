@@ -5385,9 +5385,11 @@ DROP FUNCTION IF EXISTS public.engram_extraction_turn_groups(text, text);
 --   group's earliest turn, an observation-only window that the session's
 --   (occurred_at, id) order runs before the prompt.
 -- Read only.
+-- statement_timeout: as engram_extraction_pending; it is an RPC of its own.
 CREATE OR REPLACE FUNCTION public.engram_extraction_turn_groups(p_version text, p_session text, p_any_version boolean) RETURNS TABLE(session_id text, turn_id uuid, owner_id uuid, anchor_id uuid, observed boolean)
     LANGUAGE plpgsql STABLE
     SET search_path TO 'public'
+    SET statement_timeout TO '270s'
     AS $$
 DECLARE
   v_budget constant integer := 24000;
@@ -5410,6 +5412,16 @@ BEGIN
       SELECT st.anchor_item_id AS aid, st.finished
         FROM public.engram_extraction_run_state(p_version, p_session) st
     ), seen AS (
+      -- Membership in seen is tested below with IN and NOT IN outside a join
+      -- (in a select list, and negated), which Postgres runs as a hashed
+      -- subplan: one hash of seen, one probe per row. It must not become a
+      -- join. Postgres has no statistics for ids unnested from
+      -- stats.observation_sources and estimates seen at one row, so a join on
+      -- it can turn into a nested loop that repeats its other side once per
+      -- observed turn: with a few hundred open prompts and a few thousand
+      -- observed turns that ran past an hour per call. The ids are never NULL
+      -- (validated uuid text here, primary keys there), so NOT IN means NOT
+      -- EXISTS.
       SELECT DISTINCT lower(x.v)::uuid AS id
         FROM public.memory_extraction_runs rr
        CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(rr.stats -> 'observation_sources') = 'array'
@@ -5426,15 +5438,10 @@ BEGIN
          AND NOT coalesce(st.finished, false)
          AND NOT (p_any_version AND EXISTS (SELECT 1 FROM public.memory_extraction_runs x
                                              WHERE x.anchor_item_id = p.id AND x.status = 'succeeded'))
-    ), prev_turn AS MATERIALIZED (
-      -- The latest turn before each open prompt, looked up once per prompt.
-      -- MATERIALIZED is load-bearing: Postgres has no statistics for the
-      -- turn ids unnested from stats.observation_sources and estimates seen
-      -- at one row, so an inlined lookup ends up inside a nested loop driven
-      -- by seen and repeats once per observed turn (observed turns times
-      -- open prompts; past an hour per call on a backlog of a few hundred
-      -- open prompts).
-      SELECT c.id, op.sid, c.occurred_at AS t_at, least(char_length(c.content), v_budget) AS len, op.id AS owner
+    ), prev_turn AS (
+      -- The latest turn before each open prompt, and whether a run observed it.
+      SELECT c.id, op.sid, c.occurred_at AS t_at, least(char_length(c.content), v_budget) AS len, op.id AS owner,
+             c.id IN (SELECT sn.id FROM seen sn) AS observed
         FROM open_prompt op
        CROSS JOIN LATERAL (SELECT t.id, t.occurred_at, t.content
                              FROM public.memory_items t
@@ -5450,7 +5457,7 @@ BEGIN
         FROM public.memory_items t
        WHERE t.class = 'utterance' AND t.kind = 'assistant_turn' AND t.forgotten_at IS NULL
          AND t.session_id IS NOT NULL AND (p_session IS NULL OR t.session_id = p_session)
-         AND NOT EXISTS (SELECT 1 FROM seen sn WHERE sn.id = t.id)
+         AND t.id NOT IN (SELECT sn.id FROM seen sn)
     ), banded AS (
       -- Walking a session newest first, each open prompt starts a band that
       -- holds the turns before it, back to the previous open prompt.
@@ -5467,7 +5474,7 @@ BEGIN
       UNION ALL
       SELECT pt.id, pt.sid, pt.t_at, pt.len, pt.owner, true
         FROM prev_turn pt
-       WHERE EXISTS (SELECT 1 FROM seen sn WHERE sn.id = pt.id)
+       WHERE pt.observed
     )
     SELECT sh.sid, sh.owner, sh.id, sh.len, sh.was_seen
       FROM shown sh
@@ -5541,7 +5548,8 @@ DROP FUNCTION IF EXISTS public.engram_extraction_pending(text, integer, integer,
 -- PostgREST does not cancel the query when the client leaves; without the
 -- bound an abandoned call kept running and the next tick started another.
 -- At 270 seconds Postgres ends the call first and the caller gets SQLSTATE
--- 57014. Called from psql the setting has no effect on the statement.
+-- 57014. Called from psql, or from another function, the setting does not
+-- bound the statement already running.
 CREATE OR REPLACE FUNCTION public.engram_extraction_pending(p_version text, p_limit integer, p_idle_seconds integer, p_now timestamp with time zone) RETURNS TABLE(anchor_item_id uuid, session_id text, anchor_kind text, occurred_at timestamp with time zone, failures integer, held_failures integer, transient_failures integer, running_run_id uuid, running_started_at timestamp with time zone)
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'public'
