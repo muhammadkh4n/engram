@@ -3,7 +3,8 @@
  * RPC returns it and a raw model reply. The reply runs through the same path a
  * live run takes (render, JSON call, parse, gate, commit payload), so these
  * pin what the gate stores and rejects for replies a model actually writes:
- * a reworded quote or question, an assistant "we decided", a two-character
+ * a reworded quote, a reworded or markdown-stripped question, an assistant
+ * "we decided", a two-character
  * answer, a standing rule and an evidenced finding.
  */
 import { readFileSync } from 'node:fs'
@@ -150,12 +151,17 @@ describe('recorded extraction replies', () => {
     })
   })
 
-  it('rejects a question the assistant did not ask in those words', async () => {
+  it('stores MK\'s words without a question the assistant did not ask in those words, and counts it', async () => {
     const { result, payload } = await run('02-reworded-question')
 
-    expect(result.rejected).toEqual([{ item: 'statement', index: 0, rule: 'question_not_found' }])
-    expect(payload.items).toEqual([])
-    expect(payload.stats).toMatchObject({ question_markdown_matched: 0 })
+    expect(result.rejected).toEqual([])
+    expect(payload.items).toHaveLength(1)
+    expect(payload.items[0]).toMatchObject({ class: 'mk_statement', content: 'yes', context: null })
+    expect(payload.stats).toMatchObject({
+      statements: { proposed: 1, stored: 1, rejected: 0 },
+      question_markdown_matched: 0,
+      question_dropped: 1,
+    })
   })
 
   it('stores a question the reply copied without its markdown, in the turn\'s own characters', async () => {
@@ -171,6 +177,7 @@ describe('recorded extraction replies', () => {
     expect(payload.stats).toMatchObject({
       statements: { proposed: 1, stored: 1, rejected: 0 },
       question_markdown_matched: 1,
+      question_dropped: 0,
     })
   })
 

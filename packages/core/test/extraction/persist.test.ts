@@ -77,7 +77,7 @@ function observation(over: Record<string, unknown>): Record<string, unknown> {
 function gated(window: ExtractionWindow, reply: Record<string, unknown>): GateResult {
   const parsed = parseReply(JSON.stringify(reply))
   if (!parsed.ok) throw new Error(parsed.reason)
-  return gateWindow(window, parsed)
+  return gateWindow(window, parsed, { unfoundQuestion: 'store_without' })
 }
 
 describe('buildCommitPayload', () => {
@@ -270,6 +270,7 @@ describe('buildCommitPayload', () => {
       scope_downgraded: 0,
       valid_at_clamped: 0,
       question_markdown_matched: 0,
+      question_dropped: 0,
     })
   })
 })

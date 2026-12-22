@@ -55,6 +55,8 @@ export interface GatedStatement {
   context: string | null
   /** The question was found only with markdown emphasis set aside. */
   questionMarkdownMatched: boolean
+  /** The model cited a question the window does not hold, so none is stored. */
+  questionDropped: boolean
   kind: StatementKind
   standing: boolean
   /** The scope after downgrades; it decides the three columns below. */
@@ -97,6 +99,21 @@ export interface GateResult {
   scopeDowngraded: number
   validAtClamped: number
   questionMarkdownMatched: number
+  questionDropped: number
+}
+
+/**
+ * What the gate does with a statement whose cited question is not in the
+ * window. `reject` refuses it as `question_not_found`, so a caller that can ask
+ * again gets the chance to cite the question exactly. `store_without` keeps
+ * MK's quote, which the gate has already found word for word, and stores no
+ * question: the model's rewording is never stored, and an extraction run cannot
+ * ask again, so refusing would lose MK's words.
+ */
+export type UnfoundQuestion = 'reject' | 'store_without'
+
+export interface GateOptions {
+  unfoundQuestion: UnfoundQuestion
 }
 
 type Verdict<T> = { ok: true; value: T } | { ok: false; rule: RejectionRule }
@@ -111,6 +128,7 @@ interface Aliases {
 export function gateWindow(
   window: ExtractionWindow,
   parsed: Extract<ParsedReply, { ok: true }>,
+  options: GateOptions,
 ): GateResult {
   const aliases = aliasesOf(window)
   const rejected: ExtractionRejection[] = [...parsed.rejected]
@@ -118,7 +136,7 @@ export function gateWindow(
 
   const statements: GatedStatement[] = []
   for (const proposal of parsed.statements) {
-    const verdict = withDuplicates(seen, 'statement', gateStatement(window, aliases, proposal))
+    const verdict = withDuplicates(seen, 'statement', gateStatement(window, aliases, proposal, options))
     if (verdict.ok) statements.push(verdict.value)
     else rejected.push({ item: 'statement', index: proposal.index, rule: verdict.rule })
   }
@@ -137,6 +155,7 @@ export function gateWindow(
     scopeDowngraded: statements.filter((s) => s.scopeDowngraded).length,
     validAtClamped: observations.filter((o) => o.validAtClamped).length,
     questionMarkdownMatched: statements.filter((s) => s.questionMarkdownMatched).length,
+    questionDropped: statements.filter((s) => s.questionDropped).length,
   }
 }
 
@@ -146,6 +165,7 @@ function gateStatement(
   window: ExtractionWindow,
   aliases: Aliases,
   p: ProposedStatement,
+  options: GateOptions,
 ): Verdict<GatedStatement> {
   if (p.index >= MAX_ITEMS_PER_SIDE) return reject('over_limit')
   const utterance = window.utterance
@@ -158,7 +178,8 @@ function gateStatement(
   }
   if (!quoteOccursIn(p.quote, utterance.content)) return reject('quote_not_found')
   const question = p.question === null ? null : questionSpan(window, p.question)
-  if (question === undefined) return reject('question_not_found')
+  const questionDropped = question === undefined && options.unfoundQuestion === 'store_without'
+  if (question === undefined && !questionDropped) return reject('question_not_found')
   if (!subjectLabelValid(p.subject)) return reject('bad_subject')
 
   const columns = statementColumns(window, p.scope)
@@ -168,6 +189,7 @@ function gateStatement(
     content: exactSpan(utterance.content, p.quote),
     context: question?.text ?? null,
     questionMarkdownMatched: question?.ignoringEmphasis ?? false,
+    questionDropped,
     kind: p.kind,
     standing: p.standing,
     ...columns,

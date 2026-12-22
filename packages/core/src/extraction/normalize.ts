@@ -80,23 +80,22 @@ const EMPHASIS_ALL = /[*_`~]/g
  * emphasis is set aside on both sides, then the quote rule applied; null when
  * it is not there or holds nothing but emphasis. The span is widened over
  * emphasis characters touching either edge, so `**Store:** x` is stored with
- * both markers. A haystack that is not NFC has no index map, so the model's
- * string is stored, as `exactSpan` does.
+ * both markers. The span is cut from the haystack's NFC form, which is the
+ * haystack itself for transcript text, so the stored text is always the
+ * turn's and never the model's copy.
  */
 export function spanIgnoringEmphasis(haystack: string, needle: string): string | null {
   const target = normalizeQuote(needle.replace(EMPHASIS_ALL, ''))
   if (target === '') return null
-  if (!isNfc(haystack)) {
-    return normalizeQuote(haystack.replace(EMPHASIS_ALL, '')).includes(target) ? needle : null
-  }
-  const { norm, map } = normalizeWithMap(haystack, EMPHASIS)
+  const text = haystack.normalize('NFC')
+  const { norm, map } = normalizeWithMap(text, EMPHASIS)
   const at = norm.indexOf(target)
   if (at < 0) return null
   let start = map[at]!
   let end = map[at + target.length - 1]! + 1
-  while (start > 0 && EMPHASIS.test(haystack[start - 1]!)) start--
-  while (end < haystack.length && EMPHASIS.test(haystack[end]!)) end++
-  return haystack.slice(start, end)
+  while (start > 0 && EMPHASIS.test(text[start - 1]!)) start--
+  while (end < text.length && EMPHASIS.test(text[end]!)) end++
+  return text.slice(start, end)
 }
 
 export function isNfc(text: string): boolean {

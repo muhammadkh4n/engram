@@ -99,10 +99,10 @@ describe('spanIgnoringEmphasis', () => {
     expect(spanIgnoringEmphasis('**keep** Postgres', '** `` __ ~')).toBeNull()
   })
 
-  it("returns the model's string when the text is not NFC", () => {
+  it("cuts the span from the turn's NFC form when the turn is not NFC, never returning the model's copy", () => {
     const haystack = '**cafe\u0301** menu?'
     expect(isNfc(haystack)).toBe(false)
-    expect(spanIgnoringEmphasis(haystack, 'caf\u00e9 menu?')).toBe('caf\u00e9 menu?')
+    expect(spanIgnoringEmphasis(haystack, 'caf\u00e9 menu')).toBe('**caf\u00e9** menu')
   })
 })
 

@@ -124,7 +124,7 @@ const ALLOWED: readonly Allowed[] = [
   },
   {
     file: 'packages/core/src/extraction/normalize.ts',
-    line: 'return haystack.slice(start, end)',
+    line: 'return text.slice(start, end)',
     reason: "the span's ends are the haystack positions of a whole question's first and last units with only ASCII emphasis set aside, and widening steps over ASCII emphasis only, so both ends stay on character boundaries",
   },
   {
