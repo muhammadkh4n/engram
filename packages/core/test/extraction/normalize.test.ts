@@ -84,6 +84,12 @@ describe('spanIgnoringEmphasis', () => {
     expect(spanIgnoringEmphasis('keep `x_y` and ** z', 'x_y')).toBe('`x_y`')
   })
 
+  it('keeps a character outside the BMP whole at either edge of the span', () => {
+    const span = spanIgnoringEmphasis('see **\u{1F600} Store:** x \u{1F680}?', '\u{1F600} Store: x \u{1F680}')
+    expect(span).toBe('**\u{1F600} Store:** x \u{1F680}')
+    expect(span!.isWellFormed()).toBe(true)
+  })
+
   it('applies the quote rule to quotes and spacing as well', () => {
     expect(spanIgnoringEmphasis('**Don\u2019t**  ship  it?', "Don't ship it?")).toBe('**Don\u2019t**  ship  it?')
   })

@@ -123,6 +123,11 @@ const ALLOWED: readonly Allowed[] = [
     reason: "the span's ends are the haystack positions of a whole quote's first and last units, so a well-formed quote only matches on character boundaries",
   },
   {
+    file: 'packages/core/src/extraction/normalize.ts',
+    line: 'return haystack.slice(start, end)',
+    reason: "the span's ends are the haystack positions of a whole question's first and last units with only ASCII emphasis set aside, and widening steps over ASCII emphasis only, so both ends stay on character boundaries",
+  },
+  {
     file: 'packages/core/src/extraction/run.ts',
     line: 'id.slice(0, ID_PREFIX_CHARS)',
     reason: 'an item id is a uuid, which is ASCII',
