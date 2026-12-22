@@ -5426,6 +5426,22 @@ BEGIN
          AND NOT coalesce(st.finished, false)
          AND NOT (p_any_version AND EXISTS (SELECT 1 FROM public.memory_extraction_runs x
                                              WHERE x.anchor_item_id = p.id AND x.status = 'succeeded'))
+    ), prev_turn AS MATERIALIZED (
+      -- The latest turn before each open prompt, looked up once per prompt.
+      -- MATERIALIZED is load-bearing: Postgres has no statistics for the
+      -- turn ids unnested from stats.observation_sources and estimates seen
+      -- at one row, so an inlined lookup ends up inside a nested loop driven
+      -- by seen and repeats once per observed turn (observed turns times
+      -- open prompts; past an hour per call on a backlog of a few hundred
+      -- open prompts).
+      SELECT c.id, op.sid, c.occurred_at AS t_at, least(char_length(c.content), v_budget) AS len, op.id AS owner
+        FROM open_prompt op
+       CROSS JOIN LATERAL (SELECT t.id, t.occurred_at, t.content
+                             FROM public.memory_items t
+                            WHERE t.session_id = op.sid AND t.class = 'utterance' AND t.kind = 'assistant_turn'
+                              AND t.forgotten_at IS NULL AND (t.occurred_at, t.id) < (op.t_at, op.id)
+                            ORDER BY t.occurred_at DESC, t.id DESC
+                            LIMIT 1) c
     ), unseen AS (
       SELECT op.id, op.sid, op.t_at, true AS is_prompt, 0 AS len
         FROM open_prompt op
@@ -5449,15 +5465,9 @@ BEGIN
         FROM owned o
        WHERE NOT o.is_prompt
       UNION ALL
-      SELECT c.id, op.sid, c.occurred_at, least(char_length(c.content), v_budget), op.id, true
-        FROM open_prompt op
-       CROSS JOIN LATERAL (SELECT t.id, t.occurred_at, t.content
-                             FROM public.memory_items t
-                            WHERE t.session_id = op.sid AND t.class = 'utterance' AND t.kind = 'assistant_turn'
-                              AND t.forgotten_at IS NULL AND (t.occurred_at, t.id) < (op.t_at, op.id)
-                            ORDER BY t.occurred_at DESC, t.id DESC
-                            LIMIT 1) c
-       WHERE EXISTS (SELECT 1 FROM seen sn WHERE sn.id = c.id)
+      SELECT pt.id, pt.sid, pt.t_at, pt.len, pt.owner, true
+        FROM prev_turn pt
+       WHERE EXISTS (SELECT 1 FROM seen sn WHERE sn.id = pt.id)
     )
     SELECT sh.sid, sh.owner, sh.id, sh.len, sh.was_seen
       FROM shown sh
@@ -5525,9 +5535,17 @@ DROP FUNCTION IF EXISTS public.engram_extraction_pending(text, integer, integer,
 -- counted ones of each class; running_run_id and running_started_at name a
 -- run still open on the anchor, which the caller closes as failed once it is
 -- stale (its worker died) before beginning a new one.
+-- statement_timeout bounds a call made through PostgREST, which hoists a
+-- function's statement_timeout to the request's transaction. Every client
+-- uses Node's fetch, which abandons a response after 300 seconds, and
+-- PostgREST does not cancel the query when the client leaves; without the
+-- bound an abandoned call kept running and the next tick started another.
+-- At 270 seconds Postgres ends the call first and the caller gets SQLSTATE
+-- 57014. Called from psql the setting has no effect on the statement.
 CREATE OR REPLACE FUNCTION public.engram_extraction_pending(p_version text, p_limit integer, p_idle_seconds integer, p_now timestamp with time zone) RETURNS TABLE(anchor_item_id uuid, session_id text, anchor_kind text, occurred_at timestamp with time zone, failures integer, held_failures integer, transient_failures integer, running_run_id uuid, running_started_at timestamp with time zone)
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'public'
+    SET statement_timeout TO '270s'
     AS $$
 BEGIN
   IF p_version IS NULL OR p_version !~ '\S' OR char_length(p_version) > 64 THEN
@@ -5876,9 +5894,11 @@ DROP FUNCTION IF EXISTS public.engram_extraction_window(uuid, integer, integer, 
 -- scoped to a plan is in scope only under that plan, the slug of the anchor
 -- event's first plan folder, and one scoped to a session only in that session.
 -- Times are UTC ISO 8601 with microseconds, whatever the session TimeZone.
+-- statement_timeout: as engram_extraction_pending, which reads the same turn groups.
 CREATE OR REPLACE FUNCTION public.engram_extraction_window(p_anchor uuid, p_subject_limit integer, p_recent_limit integer, p_version text, p_any_version boolean) RETURNS jsonb
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'public'
+    SET statement_timeout TO '270s'
     AS $$
 DECLARE
   a public.memory_items%ROWTYPE;
@@ -6961,9 +6981,11 @@ DROP FUNCTION IF EXISTS public.engram_extraction_session_anchors(text, text);
 -- p_version did, so what other versions extracted is run again. running_run_id and running_started_at name a run
 -- still open on it. Backoff and failure limits are not applied: an operator
 -- re-run decides for itself. Read only.
+-- statement_timeout: as engram_extraction_pending, which reads the same turn groups.
 CREATE OR REPLACE FUNCTION public.engram_extraction_session_anchors(p_version text, p_session text, p_any_version boolean) RETURNS TABLE(anchor_item_id uuid, anchor_kind text, occurred_at timestamp with time zone, succeeded boolean, running_run_id uuid, running_started_at timestamp with time zone)
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'public'
+    SET statement_timeout TO '270s'
     AS $$
 BEGIN
   IF p_version IS NULL OR p_version !~ '\S' OR char_length(p_version) > 64 THEN
