@@ -191,6 +191,34 @@ describe('the decision pass', () => {
     expect(commit.stats.decisions).toMatchObject({ independent: 1 })
   })
 
+  it('commits nothing and counts nothing when the decision call is refused with a 402, then extracts the window once', async () => {
+    const fixture = load('01-older-ruling-superseded')
+    const labels: (string | undefined)[] = []
+    let credits = false
+    const intelligence: IntelligenceAdapter = {
+      async completeJson(req) {
+        labels.push(req.label)
+        const isDecision = req.label === DECISION_LABEL
+        if (isDecision && !credits) throw Object.assign(new Error('requires more credits'), { status: 402 })
+        return { text: isDecision ? fixture.decision_reply : fixture.reply, finishReason: 'stop', model: 'tst-model' }
+      },
+    }
+    const refused = new FixtureStore(fixture.window, fixture.reads)
+    const run = (store: ExtractionStore) =>
+      runExtractionTick({ store, intelligence, model: 'tst-chat-model', log: () => {} })
+
+    expect(await run(refused)).toMatchObject({ windows: 1, succeeded: 0, transient: 1 })
+    expect(refused.commits).toEqual([])
+    expect(refused.failures).toMatchObject([{ failure: 'transient', counted: false }])
+    expect(labels).toEqual(['extraction', DECISION_LABEL])
+
+    credits = true
+    const paid = new FixtureStore(fixture.window, fixture.reads)
+    expect(await run(paid)).toMatchObject({ windows: 1, succeeded: 1 })
+    expect(paid.commits).toHaveLength(1)
+    expect(paid.commits[0]!.items).toHaveLength(1)
+  })
+
   it('makes no candidate read and no decision call for a one-off statement on a new subject', async () => {
     const fixture = load('01-older-ruling-superseded')
     const reply = fixture.reply

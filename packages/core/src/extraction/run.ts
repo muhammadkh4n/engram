@@ -27,7 +27,7 @@
  * - the model call was answered (an empty, moderated, cut-off or unreadable
  *   reply, or an HTTP status the provider refused the request with), so the
  *   failure is the window's own;
- * - the model call went unanswered (5xx, 408, 429, 404, 409, 401-403, a
+ * - the model call went unanswered (5xx, 408, 429, 404, 409, 401, 403, a
  *   network fault, an open circuit, an error with no status), and one minimal
  *   probe sent at once to the same adapter and model was answered: it
  *   resolved, or the provider refused it with an HTTP status;
@@ -35,7 +35,10 @@
  *   reading the window or committing it.
  * When the probe goes unanswered too, the provider is down: the failure backs
  * the anchor off uncounted and the tick ends, so an outage tick makes two
- * calls and an outage of any length exhausts no anchor. Any other store
+ * calls and an outage of any length exhausts no anchor. A 402 is never the
+ * window's own: a nearly empty balance pays for the small probe and refuses
+ * the window, so no probe is sent, the failure is not counted and the tick
+ * ends; the backoff brings the anchor back after a top-up. Any other store
  * failure (no SQLSTATE, a PostgREST code, a timeout) is the store being down
  * or slow: it is not counted either, and the tick ends. An exhausted anchor no
  * longer holds its session's later anchors back.
@@ -44,6 +47,7 @@
  */
 import {
   classifyExtractionError,
+  isOutOfCredits,
   isProviderRefusal,
   type CompleteJsonRequest,
   type CompleteJsonResult,
@@ -282,7 +286,7 @@ export interface ExtractionTickResult {
 }
 
 /**
- * `outage`: the provider (an unanswered call and probe) or the store (a read
+ * `outage`: the provider (an unanswered call and probe, or no credits) or the store (a read
  * or commit it did not refuse for the window's data) is down; the failure is
  * not counted and the tick ends.
  */
@@ -489,7 +493,8 @@ async function failHeld(
  * be used, a request refused with an HTTP status) counts. Any other one,
  * including an error with no status, counts only when a probe sent at once is
  * answered; otherwise the provider is down, nothing is counted and the tick
- * ends.
+ * ends. Out of credits ends it the same way without a probe, which a nearly
+ * empty balance could still pay for.
  */
 async function failCall(
   deps: TickDeps,
@@ -500,7 +505,8 @@ async function failCall(
 ): Promise<WindowStatus> {
   const failure = extractionFailureClass(err)
   const answered = isExtractionReplyError(err) || isProviderRefusal(err)
-  const counted = answered || (await providerAnswers(deps.intelligence))
+  const outOfCredits = isOutOfCredits(err)
+  const counted = answered || (!outOfCredits && (await providerAnswers(deps.intelligence)))
   const call = isExtractionReplyError(err) ? err.call : null
   const closed = await deps.store.extractionFail(runId, {
     error: describeError(err),
@@ -510,7 +516,11 @@ async function failCall(
   })
   line(failure, ` error=${errorLabel(err)} counted=${counted}`)
   if (!counted) {
-    deps.log('extraction: a window call and the probe after it went unanswered, so the tick ends; the provider is down')
+    deps.log(
+      outOfCredits
+        ? 'extraction: the provider account is out of credits (402), so the tick ends; nothing is counted against the window'
+        : 'extraction: a window call and the probe after it went unanswered, so the tick ends; the provider is down',
+    )
     return 'outage'
   }
   if (closed) logIfExhausted(deps.log, anchor, failure)

@@ -544,8 +544,10 @@ export type ExtractionErrorClass = 'transient' | 'held'
  *  (the SDK retries it itself): neither depends on the digest. */
 const UNAVAILABLE_STATUSES: ReadonlySet<number> = new Set([404, 409])
 
+const PAYMENT_REQUIRED = 402
+
 /** Key, billing and permission rejections. They never depend on the batch. */
-const CREDENTIAL_STATUSES: ReadonlySet<number> = new Set([401, 402, 403])
+const CREDENTIAL_STATUSES: ReadonlySet<number> = new Set([401, PAYMENT_REQUIRED, 403])
 
 /** Request timeout and rate limit; every 5xx is transient too. */
 const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([408, 429])
@@ -635,6 +637,14 @@ export function classifyExtractionError(err: unknown): ExtractionErrorClass {
  */
 export function isProviderRefusal(err: unknown): boolean {
   return httpStatus(err) !== undefined && classifyExtractionError(err) === 'held'
+}
+
+/**
+ * The account cannot pay for the call (402). A smaller call sent right after
+ * can still be paid for, so its answer says nothing about this one.
+ */
+export function isOutOfCredits(err: unknown): boolean {
+  return httpStatus(err) === PAYMENT_REQUIRED
 }
 
 /** A key, billing or permission rejection (401, 402, 403): transient for the
