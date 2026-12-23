@@ -58,6 +58,11 @@ const ALLOWED: readonly Allowed[] = [
     reason: 'cuts an array of code points, so no pair is split',
   },
   {
+    file: 'packages/core/src/extraction/gate.ts',
+    line: 'cited.slice(questionLabel(labelled).length)',
+    reason: 'starts after an ASCII label the text begins with, and the cut text is only searched for, never stored',
+  },
+  {
     file: 'packages/core/src/extraction/retractions.ts',
     line: 'sentence.slice(0, match.index)',
     reason: 'ends where an ASCII retraction phrase matched, and the cut text is only read for negation words, never stored',

@@ -3,7 +3,12 @@ import { describe, it, expect } from 'vitest'
 import { gateWindow, type GateOptions, type GateResult } from '../../src/extraction/gate.js'
 import { parseReply } from '../../src/extraction/reply.js'
 import { quoteOccursIn } from '../../src/items/quote.js'
-import { buildWindow, type RawExtractionWindow, type RawWindowUtterance } from '../../src/extraction/window.js'
+import {
+  buildWindow,
+  renderUserMessage,
+  type RawExtractionWindow,
+  type RawWindowUtterance,
+} from '../../src/extraction/window.js'
 
 const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 
@@ -377,6 +382,75 @@ describe('gateWindow: dialog answers', () => {
     const result = gate(DIALOG, [stmt({ quote: 'Postgres only', question: 'drop the fallback' })])
     expect(rules(result)).toEqual(['statement:0:question_not_found'])
   })
+
+  describe('a question cited with the label its line starts with', () => {
+    const SECOND = 'Should **capture** keep the `spool`?'
+    const TWO: RawExtractionWindow = {
+      ...DIALOG,
+      anchor_event: {
+        payload: {
+          questions: [
+            { question: QUESTION, header: 'Store', options: [], multiSelect: false },
+            { question: SECOND, header: 'Spool', options: [], multiSelect: false },
+          ],
+          answers: { [QUESTION]: 'Postgres only', [SECOND]: 'no SQLite anywhere' },
+        },
+        plan_dirs: [],
+      },
+    }
+    const cite = (question: string): GateResult => gate(TWO, [stmt({ quote: 'Postgres only', question })])
+
+    it('stores the question without the label, from the line exactly as the model is shown it', () => {
+      const line = renderUserMessage(buildWindow(TWO))
+        .split('\n')
+        .find((l) => l.endsWith(QUESTION))!
+      expect(line).toBe(`QUESTION q-1: ${QUESTION}`)
+
+      const result = cite(line)
+      expect(rules(result)).toEqual([])
+      expect(result.statements[0]).toMatchObject({
+        context: QUESTION,
+        questionLabelMatched: true,
+        questionMarkdownMatched: false,
+        questionDropped: false,
+      })
+      expect(result.questionLabelMatched).toBe(1)
+    })
+
+    it('sets markdown emphasis aside after the label too', () => {
+      const result = cite('QUESTION q-2: Should capture keep the spool?')
+      expect(result.statements[0]).toMatchObject({
+        context: SECOND,
+        questionLabelMatched: true,
+        questionMarkdownMatched: true,
+      })
+    })
+
+    it.each([
+      ['a reworded question', 'QUESTION q-1: Which store does the capture route use?'],
+      ['the label of another question', `QUESTION q-2: ${QUESTION}`],
+      ['a label the window does not hold', `QUESTION q-9: ${QUESTION}`],
+      ['a bare label', 'QUESTION q-1: '],
+      ['another line of the dialog', `ANSWER: ${QUESTION}`],
+    ])('does not find %s', (_name, question) => {
+      expect(rules(cite(question))).toEqual(['statement:0:question_not_found'])
+    })
+
+    it('keeps a label that is part of the question itself', () => {
+      const own = `QUESTION q-1: ${QUESTION}`
+      const raw = {
+        ...DIALOG,
+        anchor_event: { payload: { questions: [{ question: own, options: [] }], answers: { [own]: 'Postgres only' } }, plan_dirs: [] },
+      }
+      const result = gate(raw, [stmt({ quote: 'Postgres only', question: own })])
+      expect(result.statements[0]).toMatchObject({ context: own, questionLabelMatched: false })
+    })
+
+    it('does not drop a label in a reply to a prompt, whose window shows none', () => {
+      const result = gate(PROMPT, [stmt({ question: 'QUESTION q-1: Should the capture route keep Postgres' })])
+      expect(rules(result)).toEqual(['statement:0:question_not_found'])
+    })
+  })
 })
 
 describe('gateWindow: attribution', () => {
@@ -552,6 +626,7 @@ describe('gateWindow: resolved references', () => {
       scopeDowngraded: 0,
       validAtClamped: 0,
       questionMarkdownMatched: 0,
+      questionLabelMatched: 0,
       questionDropped: 0,
     })
   })

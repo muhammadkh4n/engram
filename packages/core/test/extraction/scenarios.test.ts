@@ -3,7 +3,7 @@
  * RPC returns it and a raw model reply. The reply runs through the same path a
  * live run takes (render, JSON call, parse, gate, commit payload), so these
  * pin what the gate stores and rejects for replies a model actually writes:
- * a reworded quote, a reworded or markdown-stripped question, an assistant
+ * a reworded quote, a reworded, markdown-stripped or labelled question, an assistant
  * "we decided", a two-character
  * answer, a standing rule and an evidenced finding.
  */
@@ -40,6 +40,7 @@ const SCENARIOS = [
   '06-standing-rule',
   '07-evidenced-observation',
   '08-markdown-question',
+  '09-labelled-question',
 ] as const
 type ScenarioName = (typeof SCENARIOS)[number]
 
@@ -177,6 +178,20 @@ describe('recorded extraction replies', () => {
     expect(payload.stats).toMatchObject({
       statements: { proposed: 1, stored: 1, rejected: 0 },
       question_markdown_matched: 1,
+      question_dropped: 0,
+    })
+  })
+
+  it('stores a dialog question the reply copied with its line label, without the label', async () => {
+    const { result, payload } = await run('09-labelled-question')
+    const question = 'Drop the old spool after the cutover?'
+
+    expect(result.rejected).toEqual([])
+    expect(payload.items).toHaveLength(1)
+    expect(payload.items[0]).toMatchObject({ content: 'ok', context: question, searchText: `${question} — ok` })
+    expect(payload.stats).toMatchObject({
+      question_label_matched: 1,
+      question_markdown_matched: 0,
       question_dropped: 0,
     })
   })
