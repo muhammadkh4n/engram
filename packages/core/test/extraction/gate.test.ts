@@ -446,6 +446,18 @@ describe('gateWindow: dialog answers', () => {
       expect(result.statements[0]).toMatchObject({ context: own, questionLabelMatched: false })
     })
 
+    it("stores the question's own characters when its text is not NFC", () => {
+      const own = 'Keep the cafe\u0301  route?'
+      const raw = {
+        ...DIALOG,
+        anchor_event: { payload: { questions: [{ question: own, options: [] }], answers: { [own]: 'Postgres only' } }, plan_dirs: [] },
+      }
+      for (const question of ['Keep the caf\u00e9 route?', 'QUESTION q-1: Keep the caf\u00e9 route?']) {
+        const result = gate(raw, [stmt({ quote: 'Postgres only', question })])
+        expect(result.statements[0]).toMatchObject({ context: own.normalize('NFC') })
+      }
+    })
+
     it('does not drop a label in a reply to a prompt, whose window shows none', () => {
       const result = gate(PROMPT, [stmt({ question: 'QUESTION q-1: Should the capture route keep Postgres' })])
       expect(rules(result)).toEqual(['statement:0:question_not_found'])

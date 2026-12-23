@@ -258,11 +258,13 @@ function questionSpan(window: ExtractionWindow, cited: string): QuestionSpan | u
  * Models copy a question out of a turn's markdown without its emphasis
  * (`**Table names:**` becomes `Table names:`), so a question the quote rule
  * misses in every text is looked for again with emphasis set aside. The quote
- * rule goes first, so a question it finds keeps the span it always had.
+ * rule goes first, so a question it finds keeps the span it always had. Spans
+ * are cut from the text's NFC form, which is the text itself for transcripts,
+ * so what is stored is never the model's copy.
  */
 function spanInTexts(texts: readonly string[], question: string): Omit<QuestionSpan, 'withoutLabel'> | undefined {
   const exact = texts.find((text) => quoteOccursIn(question, text))
-  if (exact !== undefined) return { text: exactSpan(exact, question), ignoringEmphasis: false }
+  if (exact !== undefined) return { text: exactSpan(exact.normalize('NFC'), question), ignoringEmphasis: false }
   for (const text of texts) {
     const span = spanIgnoringEmphasis(text, question)
     if (span !== null) return { text: span, ignoringEmphasis: true }
