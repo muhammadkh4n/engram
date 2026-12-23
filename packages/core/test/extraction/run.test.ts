@@ -280,6 +280,8 @@ type Responder = (req: CompleteJsonRequest) => Reply
 
 const PROBE_ANSWER: Reply = { text: '{"ok":true}' }
 const down = (): Error => Object.assign(new Error('upstream unavailable'), { status: 503 })
+const outOfCredits = (): Error =>
+  Object.assign(new Error('requires more credits, or fewer max_tokens'), { status: 402 })
 const badRequest = (): Error => Object.assign(new Error('bad request'), { status: 400 })
 
 /**
@@ -480,6 +482,80 @@ describe('runExtractionTick', () => {
     const exhausted = logs.filter((l) => l.includes('exhausted'))
     expect(exhausted).toEqual([expect.stringContaining(`anchor=${stuck.id.slice(0, 8)}`)])
     expect(exhausted[0]).toContain('transient=6')
+  })
+
+  it('never counts a 402, though a probe would be answered: it sends none, ends the tick and backs the anchor off', async () => {
+    const { clock, store, requests, logs, tick } = setup((req) =>
+      req.user.includes('LARGE') ? outOfCredits() : { text: EMPTY_LISTS },
+    )
+    const large = store.addAnchor('tst-session-1', T0 - 2 * 60_000, 'LARGE one')
+    const other = store.addAnchor('tst-session-2', T0 - 60_000)
+
+    const result = await tick()
+
+    expect(requests.map(isProbeRequest)).toEqual([false])
+    expect(result).toEqual({ windows: 1, succeeded: 0, held: 0, transient: 1, full: false })
+    expect(store.runsOf(large.id)).toMatchObject([{ status: 'failed', failure: 'transient', counted: false }])
+    expect(store.runsOf(other.id)).toEqual([])
+    expect(logs.some((l) => /out of credits/.test(l) && /tick ends/.test(l))).toBe(true)
+    expect(logs.some((l) => /probe/.test(l))).toBe(false)
+    expect(
+      (await store.extractionPending(pendingQuery(clock.now + factExtractionBackoffMs(1) - 1))).map((a) => a.anchorId),
+    ).toEqual([other.id])
+    expect(await store.extractionPending(pendingQuery(clock.now + factExtractionBackoffMs(1)))).toContainEqual(
+      expect.objectContaining({ anchorId: large.id, failures: 1, heldFailures: 0, transientFailures: 0 }),
+    )
+  })
+
+  it('keeps a window refused with a 402 past the transient limit, and extracts it after the top-up', async () => {
+    let credits = false
+    const { clock, store, requests, logs, tick } = setup(() => (credits ? { text: EMPTY_LISTS } : outOfCredits()))
+    const anchor = store.addAnchor('tst-session-1', T0 - 60_000)
+
+    const refusals = MAX_TRANSIENT + 6
+    for (let n = 1; n <= refusals; n++) {
+      await tick()
+      expect(store.uncountedFailures(anchor.id, EXTRACTOR_VERSION)).toHaveLength(n)
+      clock.now += factExtractionBackoffMs(n)
+    }
+    expect(factExtractionBackoffMs(refusals)).toBe(FACT_EXTRACTION_BACKOFF_MAX_MS)
+    expect(store.transientFailures(anchor.id, EXTRACTOR_VERSION)).toEqual([])
+
+    credits = true
+    await tick()
+
+    expect(store.commits.map((c) => c.anchorId)).toEqual([anchor.id])
+    expect(requests.filter(isProbeRequest)).toEqual([])
+    expect(logs.some((l) => l.includes('exhausted'))).toBe(false)
+  })
+
+  it('lets other sessions through on a balance that refuses only the large windows', async () => {
+    const { clock, store, requests, tick } = setup((req) =>
+      req.user.includes('LARGE') ? outOfCredits() : { text: EMPTY_LISTS },
+    )
+    const large: string[] = []
+    const small: string[] = []
+    for (let s = 0; s < 4; s++) large.push(store.addAnchor(`tst-session-large-${s}`, T0 - (20 - s) * 60_000, 'LARGE one').id)
+    const behind = store.addAnchor('tst-session-large-0', T0 - 60_000, 'behind a refused window').id
+    for (let s = 0; s < 4; s++) small.push(store.addAnchor(`tst-session-small-${s}`, T0 - (10 - s) * 60_000).id)
+
+    // Sessions are handed out in the order they were added, so every large
+    // window stands ahead of the small ones. The minute between ticks is the
+    // shortest backoff, the worst case for the sessions behind.
+    let ticks = 0
+    while (store.commits.length < small.length && ticks < 30) {
+      const before = windowRequests(requests).length
+      await tick()
+      expect(windowRequests(requests).slice(before).filter((r) => r.user.includes('LARGE')).length).toBeLessThanOrEqual(1)
+      clock.now += factExtractionBackoffMs(1)
+      ticks += 1
+    }
+
+    expect(new Set(store.commits.map((c) => c.anchorId))).toEqual(new Set(small))
+    expect(ticks).toBeLessThan(30)
+    expect(store.runsOf(behind)).toEqual([])
+    expect(large.flatMap((id) => store.transientFailures(id, EXTRACTOR_VERSION))).toEqual([])
+    expect(requests.filter(isProbeRequest)).toEqual([])
   })
 
   it('names no anchor exhausted when the failure that would reach the limit is an uncounted outage', async () => {
@@ -951,6 +1027,7 @@ function pendingQuery(now: number): ExtractionPendingQuery {
 
 type Behavior = 'good' | 'moderated' | 'unanswered' | 'held'
 const BEHAVIORS: Behavior[] = ['good', 'moderated', 'unanswered', 'held']
+type Outage = 'down' | 'credits'
 const PROPERTY_SEEDS = 50
 
 /** A small deterministic PRNG, so each seed replays the same scenario. */
@@ -965,19 +1042,20 @@ function mulberry32(seed: number): () => number {
   }
 }
 
-async function runSeededScenario(seed: number): Promise<void> {
+async function runSeededScenario(seed: number, kind: Outage): Promise<void> {
   const random = mulberry32(seed)
   const int = (lo: number, hi: number): number => lo + Math.floor(random() * (hi - lo + 1))
   let outage = false
   const { clock, store, requests, tick } = setup(
     (req) => {
-      if (outage) return down()
+      if (outage) return kind === 'credits' ? outOfCredits() : down()
       if (req.user.includes('[moderated]')) return { text: '', finishReason: 'content_filter' }
       if (req.user.includes('[unanswered]')) return down()
       if (req.user.includes('[held]')) return { text: 'not json' }
       return { text: EMPTY_LISTS }
     },
-    () => (outage ? down() : PROBE_ANSWER),
+    // Out of credits for a window, the balance can still pay for a probe.
+    () => (outage && kind === 'down' ? down() : PROBE_ANSWER),
   )
   const behaviorOf = new Map<string, Behavior>()
   const sessions = int(1, 4)
@@ -991,7 +1069,7 @@ async function runSeededScenario(seed: number): Promise<void> {
   }
   const good = [...behaviorOf].filter(([, b]) => b === 'good').map(([id]) => id)
   const bad = behaviorOf.size - good.length
-  const context = `seed ${seed}: ${sessions} sessions, ${behaviorOf.size} anchors, ${bad} bad`
+  const context = `seed ${seed}, ${kind}: ${sessions} sessions, ${behaviorOf.size} anchors, ${bad} bad`
 
   const outageTicks = int(0, 8)
   outage = true
@@ -999,9 +1077,10 @@ async function runSeededScenario(seed: number): Promise<void> {
     clock.now += FACT_EXTRACTION_BACKOFF_MAX_MS + 1000
     const before = requests.length
     await tick()
-    expect(requests.length - before, `${context}, outage tick ${i}`).toBeLessThanOrEqual(2)
+    expect(requests.length - before, `${context}, outage tick ${i}`).toBeLessThanOrEqual(kind === 'credits' ? 1 : 2)
   }
   outage = false
+  expect([...behaviorOf.keys()].flatMap((id) => store.transientFailures(id, EXTRACTOR_VERSION)), context).toEqual([])
 
   const tickLimit = bad * 7 + 2
   for (let i = 0; i < tickLimit; i++) {
@@ -1027,7 +1106,10 @@ async function runSeededScenario(seed: number): Promise<void> {
 }
 
 describe('runExtractionTick over seeded failure mixes', () => {
-  it('extracts every good anchor within bad × 7 + 2 ticks of an outage, with two calls per outage tick at most', async () => {
-    for (let seed = 1; seed <= PROPERTY_SEEDS; seed++) await runSeededScenario(seed)
+  it.each<[string, Outage]>([
+    ['the provider is down', 'down'],
+    ['the credits run out', 'credits'],
+  ])('extracts every good anchor within bad × 7 + 2 ticks after %s', async (_name, kind) => {
+    for (let seed = 1; seed <= PROPERTY_SEEDS; seed++) await runSeededScenario(seed, kind)
   })
 })
