@@ -489,10 +489,18 @@ function renderUtterance(utterance: WindowUtterance | null): string {
   return `${header}\n${utterance.dialog ? renderDialog(utterance.dialog) : utterance.content}`
 }
 
+/**
+ * What the model sees in front of a dialog question. Models copy it into the
+ * question they cite, so the gate recognises exactly this text.
+ */
+export function questionLabel(question: Pick<WindowDialogQuestion, 'alias'>): string {
+  return `QUESTION ${question.alias}: `
+}
+
 function renderDialog(dialog: WindowDialog): string {
   const blocks = dialog.questions.map((q) =>
     [
-      `QUESTION ${q.alias}: ${q.question}`,
+      `${questionLabel(q)}${q.question}`,
       ...q.options.map((o) => (o.description === null ? `OPTION: ${o.label}` : `OPTION: ${o.label} — ${o.description}`)),
       q.answer === null ? 'ANSWER:' : `ANSWER: ${q.answer}`,
       ...(q.notes === null ? [] : [`NOTES: ${q.notes}`]),

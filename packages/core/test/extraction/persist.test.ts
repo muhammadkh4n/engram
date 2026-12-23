@@ -270,6 +270,7 @@ describe('buildCommitPayload', () => {
       scope_downgraded: 0,
       valid_at_clamped: 0,
       question_markdown_matched: 0,
+      question_label_matched: 0,
       question_dropped: 0,
     })
   })

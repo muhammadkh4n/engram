@@ -26,7 +26,7 @@ import type {
   StatementKind,
   StatementScope,
 } from './reply.js'
-import type { ExtractionWindow, WindowTool } from './window.js'
+import { questionLabel, type ExtractionWindow, type WindowTool } from './window.js'
 
 export const MAX_ITEMS_PER_SIDE = 20
 export const SUBJECT_LABEL_MIN_CHARS = 2
@@ -55,6 +55,8 @@ export interface GatedStatement {
   context: string | null
   /** The question was found only with markdown emphasis set aside. */
   questionMarkdownMatched: boolean
+  /** The question was found only without the label its window line starts with. */
+  questionLabelMatched: boolean
   /** The model cited a question the window does not hold, so none is stored. */
   questionDropped: boolean
   kind: StatementKind
@@ -99,6 +101,7 @@ export interface GateResult {
   scopeDowngraded: number
   validAtClamped: number
   questionMarkdownMatched: number
+  questionLabelMatched: number
   questionDropped: number
 }
 
@@ -168,6 +171,7 @@ export function gateWindow(
     scopeDowngraded: statements.filter((s) => s.scopeDowngraded).length,
     validAtClamped: observations.filter((o) => o.validAtClamped).length,
     questionMarkdownMatched: statements.filter((s) => s.questionMarkdownMatched).length,
+    questionLabelMatched: statements.filter((s) => s.questionLabelMatched).length,
     questionDropped: statements.filter((s) => s.questionDropped).length,
   }
 }
@@ -202,6 +206,7 @@ function gateStatement(
     content: exactSpan(utterance.content, p.quote),
     context: question?.text ?? null,
     questionMarkdownMatched: question?.ignoringEmphasis ?? false,
+    questionLabelMatched: question?.withoutLabel ?? false,
     questionDropped,
     kind: p.kind,
     standing: p.standing,
@@ -216,29 +221,51 @@ function gateStatement(
   })
 }
 
+interface QuestionSpan {
+  text: string
+  ignoringEmphasis: boolean
+  withoutLabel: boolean
+}
+
 /**
  * The exact characters of the question MK answered, or undefined when it is
  * not there: inside one of the window's assistant turns for a prompt, inside
  * one dialog question for a dialog answer.
  *
+ * Models copy a dialog question with the label its line starts with
+ * (`QUESTION q-1: `). A cited question found nowhere as it stands is looked
+ * for again without that label, and only in the question the label names, so a
+ * label never leads to another question. Either way the stored text is the
+ * window's own, never the model's rewrite.
+ */
+function questionSpan(window: ExtractionWindow, cited: string): QuestionSpan | undefined {
+  const utterance = window.utterance
+  if (utterance?.kind !== 'user_answer') {
+    const span = spanInTexts(window.turns.map((t) => t.content), cited)
+    return span && { ...span, withoutLabel: false }
+  }
+  const questions = utterance.dialog?.questions ?? []
+  const span = spanInTexts(questions.map((q) => q.question), cited)
+  if (span !== undefined) return { ...span, withoutLabel: false }
+
+  const labelled = questions.find((q) => cited.startsWith(questionLabel(q)))
+  if (labelled === undefined) return undefined
+  const unlabelled = spanInTexts([labelled.question], cited.slice(questionLabel(labelled).length))
+  return unlabelled && { ...unlabelled, withoutLabel: true }
+}
+
+/**
  * Models copy a question out of a turn's markdown without its emphasis
  * (`**Table names:**` becomes `Table names:`), so a question the quote rule
- * misses is looked for again with emphasis set aside. The quote rule goes
- * first, so a question it finds keeps the span it always had; either way the
- * stored text is the turn's own, never the model's rewrite.
+ * misses in every text is looked for again with emphasis set aside. The quote
+ * rule goes first, so a question it finds keeps the span it always had. Spans
+ * are cut from the text's NFC form, which is the text itself for transcripts,
+ * so what is stored is never the model's copy.
  */
-function questionSpan(
-  window: ExtractionWindow,
-  question: string,
-): { text: string; ignoringEmphasis: boolean } | undefined {
-  const utterance = window.utterance
-  const haystacks =
-    utterance?.kind === 'user_answer'
-      ? (utterance.dialog?.questions ?? []).map((q) => q.question)
-      : window.turns.map((t) => t.content)
-  const exact = haystacks.find((text) => quoteOccursIn(question, text))
-  if (exact !== undefined) return { text: exactSpan(exact, question), ignoringEmphasis: false }
-  for (const text of haystacks) {
+function spanInTexts(texts: readonly string[], question: string): Omit<QuestionSpan, 'withoutLabel'> | undefined {
+  const exact = texts.find((text) => quoteOccursIn(question, text))
+  if (exact !== undefined) return { text: exactSpan(exact.normalize('NFC'), question), ignoringEmphasis: false }
+  for (const text of texts) {
     const span = spanIgnoringEmphasis(text, question)
     if (span !== null) return { text: span, ignoringEmphasis: true }
   }

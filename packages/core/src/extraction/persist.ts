@@ -199,6 +199,7 @@ function gateStats(gated: GateResult): Record<string, unknown> {
     scope_downgraded: gated.scopeDowngraded,
     valid_at_clamped: gated.validAtClamped,
     question_markdown_matched: gated.questionMarkdownMatched,
+    question_label_matched: gated.questionLabelMatched,
     question_dropped: gated.questionDropped,
   }
 }
