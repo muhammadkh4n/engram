@@ -137,11 +137,17 @@ function markerEntry(line: string): MarkerEntry | null {
   }
 }
 
-/** The first and the last main-session entry of the file that carry a timestamp. */
-async function firstAndLastEntries(path: string): Promise<{ first: MarkerEntry; last: MarkerEntry } | null> {
+/**
+ * The first and the last main-session entry that carry a timestamp, among the file's bytes before
+ * `end`: the part a read consumed, so a line written after that read never frames it.
+ */
+async function firstAndLastEntries(path: string, end: number): Promise<{ first: MarkerEntry; last: MarkerEntry } | null> {
+  if (end <= 0) return null
   let first: MarkerEntry | null = null
   let last: MarkerEntry | null = null
-  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity })
+  // createReadStream's `end` is the last byte read, inclusive.
+  const input = createReadStream(path, { encoding: 'utf8', start: 0, end: end - 1 })
+  const lines = createInterface({ input, crlfDelay: Infinity })
   for await (const line of lines) {
     const entry = markerEntry(line)
     if (entry === null) continue
@@ -193,12 +199,15 @@ async function fileEvents(
         : loadRelayLog(opts.relayLog.path, { mustExist: opts.relayLog.mustExist }),
     forceClose: true,
   })
-  const ends = await firstAndLastEntries(file.path)
+  const ends = await firstAndLastEntries(file.path, read.cursor.offset)
   const events: CaptureEvent[] = []
   if (ends !== null && cursor === null) events.push(sessionMarker('session_start', file.sessionId, ends.first, [], projectFor))
   events.push(...(read.events as CaptureEvent[]))
   const consumed = read.cursor.offset > (cursor?.offset ?? 0)
-  if (ends !== null && consumed && read.cursor.offset >= file.size) {
+  // The size now, not the listing's: a line written while the file was read is a tail the next run
+  // reads, and the session ends only after it.
+  const unreadTail = (await fs.stat(file.path)).size > read.cursor.offset
+  if (ends !== null && consumed && !unreadTail) {
     events.push(sessionMarker('session_end', file.sessionId, ends.last, read.cursor.plan_dirs, projectFor))
   }
   return { events, cursor: read.cursor }
