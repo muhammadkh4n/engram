@@ -63,6 +63,17 @@ interface Counts {
   redactions: number
 }
 
+/**
+ * A sweep's counts, and the transcripts it could not read, each as the first characters of its
+ * session id and the error's code or name: one such file must not keep the sweep from the rest.
+ */
+interface SweepCounts extends Counts {
+  failed: string[]
+}
+
+/** Enough of a session id to tell which transcript failed, short of the whole id. */
+const SWEEP_FAILED_ID_CHARS = 8
+
 function addCounts(total: Counts, more: Counts): void {
   total.events += more.events
   total.files += more.files
@@ -95,13 +106,30 @@ function isPlainFileName(sessionId: string): boolean {
   return sessionId.length > 0 && sessionId !== '.' && sessionId !== '..' && basename(sessionId) === sessionId && !sessionId.includes('\\')
 }
 
+/** The folder of a Remote Control session's second transcript copy. */
+const REMOTE_CONTROL_DIR = 'remote-control'
+
+/**
+ * The transcript Claude Code keeps for the user. A Remote Control session has a second copy at
+ * `<project>/<id>/remote-control/<id>.jsonl`, and its hooks name that one. Its entries look like a
+ * scripted run's, and both copies share the session's one cursor, so only the top-level file,
+ * which holds every entry of the copy, is ever read.
+ */
+function mainTranscriptPath(path: string): string {
+  const folder = dirname(resolve(path))
+  return basename(folder) === REMOTE_CONTROL_DIR ? join(dirname(dirname(folder)), basename(path)) : resolve(path)
+}
+
 /**
  * The session's transcript: the hook's `transcript_path` when that file
  * exists, else `~/.claude/projects/<any>/<session_id>.jsonl`, else null. Never
  * another session's file, and never the newest file on the machine.
  */
 export async function resolveTranscriptPath(input: ForwardedInput, env: Env): Promise<string | null> {
-  if (input.transcript_path && (await isFile(input.transcript_path))) return resolve(input.transcript_path)
+  if (input.transcript_path) {
+    const path = mainTranscriptPath(input.transcript_path)
+    if (await isFile(path)) return path
+  }
   const sessionId = input.session_id
   if (!sessionId || !isPlainFileName(sessionId)) return null
   const projects = join(env.HOME || homedir(), '.claude', 'projects')
@@ -195,7 +223,7 @@ interface SweepCandidate {
  * Code creates its transcript folder, and then no session there can need
  * catching up. Any other read error throws.
  */
-export async function sweepTranscripts(dir: string, env: Env, now = Date.now()): Promise<Counts | null> {
+export async function sweepTranscripts(dir: string, env: Env, now = Date.now()): Promise<SweepCounts | null> {
   // .since is taken first so the first run fixes the bound even when it finds no folder.
   const since = await sweepSince(env)
   let entries
@@ -218,13 +246,18 @@ export async function sweepTranscripts(dir: string, env: Env, now = Date.now()):
     }
     if (stat.mtimeMs < since) continue
     const cursor = await loadCursor(cursors, entry.name.slice(0, -'.jsonl'.length))
-    if (stat.size <= (cursor?.offset ?? 0)) continue
+    // An offset into another file, such as the session's Remote Control copy, says nothing about this one.
+    if (cursor?.transcript_path === path && stat.size <= cursor.offset) continue
     candidates.push({ path, mtimeMs: stat.mtimeMs })
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
-  const total: Counts = { events: 0, files: 0, redactions: 0 }
+  const total: SweepCounts = { events: 0, files: 0, redactions: 0, failed: [] }
   for (const c of candidates.slice(0, SWEEP_MAX_FILES)) {
-    addCounts(total, await spoolTranscript(c.path, { env, forceClose: now - c.mtimeMs >= SWEEP_IDLE_MS }))
+    try {
+      addCounts(total, await spoolTranscript(c.path, { env, forceClose: now - c.mtimeMs >= SWEEP_IDLE_MS }))
+    } catch (err) {
+      total.failed.push(`${basename(c.path).slice(0, SWEEP_FAILED_ID_CHARS)}:${errorLabel(err)}`)
+    }
   }
   return total
 }
@@ -235,7 +268,7 @@ export async function sweepTranscripts(dir: string, env: Env, now = Date.now()):
  * first message), else that of the file found by session id, else null.
  */
 function sweepDirectory(input: ForwardedInput, transcript: string | null): string | null {
-  if (input.transcript_path) return dirname(resolve(input.transcript_path))
+  if (input.transcript_path) return dirname(mainTranscriptPath(input.transcript_path))
   return transcript === null ? null : dirname(transcript)
 }
 
@@ -279,6 +312,7 @@ export async function runWorker(kind: WorkerKind, input: ForwardedInput, env: En
         await step('sweep', async () => {
           const counts = await sweepTranscripts(dir, env)
           if (counts === null) noSweepDirectory = true
+          for (const failed of counts?.failed ?? []) failures.push(`sweep:${failed}`)
           return counts ?? undefined
         })
     }

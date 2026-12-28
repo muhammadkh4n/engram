@@ -20,6 +20,7 @@ import type { ProjectRegistry } from '../capture-events/project-registry.js'
 import { resolveEventProject } from '../capture/event-project.js'
 import { eventUuidFromParts } from '../capture/event-uuid.js'
 import type { CaptureEvent, EventProject } from '../capture/events.js'
+import { loadRelayLog, relayLogPath } from '../capture/relay-log.js'
 import { loadCursor, saveCursor } from '../capture/transcript-cursor.js'
 import { readTranscriptEvents } from '../capture/transcript-reader.js'
 import type { ProjectResolver } from './project-resolver.js'
@@ -174,7 +175,11 @@ async function fileEvents(
 ) {
   const cursor = await loadCursor(opts.paths.cursors, file.sessionId)
   if (cursor !== null && cursor.offset >= file.size) return null
-  const read = await readTranscriptEvents(file.path, cursor, { resolveProject: projectFor, forceClose: true })
+  const read = await readTranscriptEvents(file.path, cursor, {
+    resolveProject: projectFor,
+    relayLog: () => loadRelayLog(relayLogPath(opts.env)),
+    forceClose: true,
+  })
   const ends = await firstAndLastEntries(file.path)
   const events: CaptureEvent[] = []
   if (ends !== null && cursor === null) events.push(sessionMarker('session_start', file.sessionId, ends.first, [], projectFor))

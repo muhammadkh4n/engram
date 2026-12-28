@@ -108,7 +108,7 @@ Every argument outside a tool's schema is an error; a value out of range is refu
 
 Runs the recall of `POST /recall` (below) in process on channel `mcp`, and writes the same log line for an answered recall. When the caller goes away mid-call, the recall stops as `/recall`'s does: no log line, and stderr gets `[engram-mcp] memory_recall aborted at <stage> after <ms> ms (queue <ms> ms)`, plus `: <cause>` at stage `unknown` (`memory_timeline` with `query` likewise, labelled `memory_timeline`); the tool answers `recall cancelled`. What counts as going away depends on the transport. Over stdio (`engram-mcp`), a `notifications/cancelled`, which the SDK client sends when its own request timeout fires, stops it, as does the stdio connection closing. Over HTTP (`/mcp`) only a dropped connection stops it: `/mcp` is stateless and builds a new server per POST, so a cancel or a client-side timeout reaches a server that holds no request.
 
-**Input:** `query` (required, 1 to 2,000 characters), `project_id` (orders that project's items first; hides none), `exclude_session_id` (at most 256 characters; leaves that session's own items out), `include_history` (boolean), `classes` and `kinds` (non-empty lists), `limit` (1 to 30, default 12), `max_chars` (200 to 4,000, default 1,500), `budget_chars` (1,000 to 12,000, default 9,000), `as_of` (ISO 8601 with an offset). Superseded and retired items, session records, commits and assistant turns come only with `include_history`; `legacy` items only when `classes` names it.
+**Input:** `query` (required, 1 to 2,000 characters), `project_id` (orders that project's items first; hides none), `exclude_session_id` (at most 256 characters; leaves that session's own items out), `include_history` (boolean), `classes` and `kinds` (non-empty lists), `limit` (1 to 30, default 12), `max_chars` (200 to 4,000, default 1,500), `budget_chars` (1,000 to 12,000, default 9,000), `as_of` (ISO 8601 with an offset). Superseded and retired items, session records, commits, assistant turns and relayed text (what another program sent into a session as if the user had typed it) come only with `include_history`; `legacy` items only when `classes` names it.
 
 **Returns:**
 
@@ -254,7 +254,7 @@ Its schema has no capture options. Hook and CLI captures go through the HTTP ser
 | `limit` | integer | 1 to 30, default 12 |
 | `max_chars` | integer | 200 to 4,000, default 1,500: characters per item text |
 | `budget_chars` | integer | 1,000 to 12,000, default 9,000: text plus question characters across all items |
-| `include_history` | boolean | Default `false`; needed for commits, PRs, assistant turns, ledger work logs and session indexes, and to see retired and replaced items |
+| `include_history` | boolean | Default `false`; needed for commits, PRs, assistant turns, relayed text, ledger work logs and session indexes, and to see retired and replaced items |
 
 The `prompt` channel shows only observations whose every evidence pointer was verified (trust 2).
 
@@ -346,6 +346,7 @@ Other statuses: 400 `{"error"}` (an unknown key, a wrong type, a value out of ra
 | `capture-state.json` | Rewritten atomically after every attempt; health checks read it. Schema below. |
 | `spool.lock` | Advisory lock (`O_CREAT\|O_EXCL`) held only for the file operations on the spool, the dead-letter file and `capture-state.json`, never across a post, so an append cannot land in a claim the flusher already read and two state rewrites cannot drop each other's update. A lock older than 30 s belongs to a dead process and is taken over. A writer that cannot take it within 2 s appends or rewrites anyway (a flush is skipped instead) and logs a `[capture-client] spool.lock held …` line to `hook.log`. |
 | `hook.log` | One summary line per capture: `[label] mode=server source=… outcome=… ms=… spool=<entries left>`. |
+| `relayed.jsonl` | Written by programs that send text into Claude Code sessions on this machine, one record each, before sending: `{"v":1,"at":…,"text_sha256":…,"session":…}` for a prompt (sha256 of the text with whitespace runs collapsed and trimmed; `session`, the id of the session it goes to, is left out when the sender cannot know it yet, and then the record matches the text in any session) or `{"v":1,"at":…,"form":…}` for a question form's tool call id. A prompt matches for ten minutes after its record. Capture reads it for background sessions and marks what matches `relayed_by`, so it is stored as the assistant's text, never the user's. While it cannot be read, or holds a record of a later version, those sessions' transcripts wait, and each one the session-start sweep reaches is logged as `sweep:<first 8 characters of its id>:<error code or name>` (`RelayLogError` for a record this version cannot read); the sweep goes on with the others. |
 
 `capture-state.json`:
 

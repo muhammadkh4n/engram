@@ -11,8 +11,9 @@ import { join, resolve } from 'node:path'
 import type { CaptureEvent } from '../../src/capture/events.js'
 import { eventUuidFromParts } from '../../src/capture/event-uuid.js'
 import { HOOK_AT_ENV, HOOK_INPUT_ENV } from '../../src/capture/hook-input.js'
+import { relayLogPath } from '../../src/capture/relay-log.js'
 import { spoolRoot } from '../../src/capture/spool.js'
-import { cursorRoot, loadCursor } from '../../src/capture/transcript-cursor.js'
+import { cursorRoot, emptyCursor, loadCursor, saveCursor } from '../../src/capture/transcript-cursor.js'
 import { runWorker, sweepTranscripts, SWEEP_IDLE_MS, SWEEP_MAX_FILES, workerLogLine } from '../../src/capture/worker.js'
 import { runDrainCli } from '../../src/capture/drain-cli.js'
 import { startCaptureStub } from './stub-server.js'
@@ -161,6 +162,55 @@ describe('transcript lookup', () => {
   })
 })
 
+describe('a Remote Control session', () => {
+  const dir = (): string => join(projects, '-work-a')
+  /** The second copy Claude Code keeps, named in the hook input: same entries, sdk entrypoint. */
+  function hostedCopy(): string {
+    const nested = join(dir(), SESSION, 'remote-control')
+    mkdirSync(nested, { recursive: true })
+    return writeTranscript(nested, SESSION, [
+      humanPrompt(uuid(1), at(1), 'rename the cursor field', { extra: { entrypoint: 'sdk-cli', promptSource: 'sdk' } }),
+    ])
+  }
+  const input = () => ({ session_id: SESSION, transcript_path: join(dir(), SESSION, 'remote-control', `${SESSION}.jsonl`), cwd: home })
+
+  it('is read from its top-level transcript, whichever copy the hook names', async () => {
+    const main = sessionTranscript(dir(), SESSION)
+    hostedCopy()
+    await runWorker('stop', input(), env)
+    expect(spooled().map((e) => e.type)).toEqual(['user_prompt', 'assistant_turn', 'user_prompt'])
+    expect((await loadCursor(cursorRoot(env), SESSION))?.transcript_path).toBe(main)
+
+    await runWorker('stop', { ...input(), transcript_path: main }, env)
+    expect(spooled()).toHaveLength(3)
+  })
+
+  it('spools nothing and saves no cursor while the top-level transcript is missing', async () => {
+    hostedCopy()
+    const result = await runWorker('stop', input(), env)
+    expect(result.failures).toEqual([])
+    expect(spooled()).toEqual([])
+    expect(await loadCursor(cursorRoot(env), SESSION)).toBeNull()
+  })
+
+  it('session-start sweeps the project folder, not the folder of the second copy', async () => {
+    mkdirSync(cursorRoot(env), { recursive: true })
+    writeFileSync(join(cursorRoot(env), '.since'), `${new Date(Date.now() - 3_600_000).toISOString()}\n`)
+    sessionTranscript(dir(), OTHER)
+    await runWorker('session-start', { ...input(), source: 'startup' }, env)
+    expect(spooled().some((e) => e.session_id === OTHER && e.type === 'assistant_turn')).toBe(true)
+  })
+
+  it('the sweep reads a transcript whose cursor belongs to the second copy, however far that one got', async () => {
+    mkdirSync(cursorRoot(env), { recursive: true })
+    writeFileSync(join(cursorRoot(env), '.since'), `${new Date(Date.now() - 3_600_000).toISOString()}\n`)
+    sessionTranscript(dir(), SESSION)
+    await saveCursor(cursorRoot(env), SESSION, { ...emptyCursor(input().transcript_path), offset: 10_000_000 })
+    await sweepTranscripts(dir(), env)
+    expect(spooled().filter((e) => e.type === 'user_prompt')).toHaveLength(2)
+  })
+})
+
 describe('the sweep', () => {
   const dir = (): string => join(projects, '-work-a')
 
@@ -285,6 +335,24 @@ describe('the sweep', () => {
 
     expect(result.failures).toEqual(['sweep:ENOTDIR'])
     expect(workerLogLine('session-start', input, result, 1)).not.toContain('sweep: no directory')
+  })
+
+  it('a transcript that cannot be read fails alone: the sweep reads the others and names it by session', async () => {
+    const now = Date.now()
+    setSince(now - 3_600_000)
+    const bg = { extra: { entrypoint: 'cli', sessionKind: 'bg' } }
+    touch(writeTranscript(dir(), SESSION, [humanPrompt(uuid(1), at(1), 'run the report', bg)]), now - 1000)
+    touch(sessionTranscript(dir(), OTHER), now - 2000)
+    mkdirSync(join(home, '.engram'), { recursive: true })
+    writeFileSync(relayLogPath(env), `${JSON.stringify({ v: 9, at: AT, form: 'toolu_1' })}\n`)
+    const own = join(dir(), '00000000-0000-4000-8000-000000005522.jsonl')
+
+    const result = await runWorker('session-start', { session_id: SESSION, transcript_path: own, cwd: home, source: 'startup' }, env)
+
+    expect(result.failures).toEqual(['sweep:00000000:RelayLogError'])
+    expect(spooled().filter((e) => e.session_id === OTHER && e.type === 'user_prompt')).toHaveLength(2)
+    expect(spooled().filter((e) => e.session_id === SESSION && e.type === 'user_prompt')).toEqual([])
+    expect(workerLogLine('session-start', { session_id: SESSION }, result, 1)).toContain('failed=sweep:00000000:RelayLogError')
   })
 })
 

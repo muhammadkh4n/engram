@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseCaptureEventsRequest } from '../../src/capture-events/validate.js'
 import { captureClientInfo, type EventProject, type TranscriptEvent } from '../../src/capture/events.js'
 import { humanPromptText, readTranscriptEvents } from '../../src/capture/transcript-reader.js'
+import { NO_RELAYS, type RelayLog } from '../../src/capture/relay-log.js'
 import type { TranscriptCursor } from '../../src/capture/transcript-cursor.js'
 import {
   appendEntries,
@@ -55,8 +56,8 @@ function expectAccepted(events: TranscriptEvent[]): void {
   if (!('error' in parsed)) expect(parsed.rejected).toEqual([])
 }
 
-async function read(path: string, cursor: TranscriptCursor | null = null, forceClose = false) {
-  const result = await readTranscriptEvents(path, cursor, { resolveProject: stubProject, forceClose })
+async function read(path: string, cursor: TranscriptCursor | null = null, forceClose = false, relays: RelayLog = NO_RELAYS) {
+  const result = await readTranscriptEvents(path, cursor, { resolveProject: stubProject, relayLog: async () => relays, forceClose })
   expectAccepted(result.events)
   return result
 }
@@ -667,6 +668,28 @@ describe('cursor', () => {
     const other = writeTranscript(dir, '00000000-0000-4000-8000-000000009001', entries)
     expect((await read(other, cursor)).events.map((e) => e.event_uuid)).toEqual([uuid(1), uuid(2)])
   })
+
+  it("reads a Remote Control session's top-level file from its start under a cursor saved against its copy", async () => {
+    // An earlier read of the copy passed over the prompt typed on the phone: the copy's entries look
+    // like a scripted run's. The top-level file holds the same lines under the same uuids.
+    const lines = (entrypoint: string) => {
+      const extra = { entrypoint, promptSource: 'sdk' }
+      return [humanPrompt(uuid(1), at(1), 'check the timer', { extra }), assistantText(uuid(2), at(2), 'It fires hourly.', { extra }), turnEnd(uuid(3), at(3), { extra })]
+    }
+    const copyDir = join(dir, SESSION, 'remote-control')
+    mkdirSync(copyDir, { recursive: true })
+    const fromCopy = await read(writeTranscript(copyDir, SESSION, lines('sdk-cli')))
+    expect(fromCopy.events).toEqual([])
+    expect(fromCopy.cursor.line).toBe(3)
+
+    const main = writeTranscript(dir, SESSION, lines('remote-control'))
+    const resumed = await read(main, fromCopy.cursor)
+    expect(resumed.events.map((e) => [e.type, e.event_uuid])).toEqual([
+      ['user_prompt', uuid(1)],
+      ['assistant_turn', uuid(2)],
+    ])
+    expect(resumed.cursor).toMatchObject({ transcript_path: main, line: 3 })
+  })
 })
 
 describe('a command compaction replays', () => {
@@ -876,5 +899,120 @@ describe('a command compaction replays', () => {
       userEntry(uuid(3), at(2), '<local-command-stdout>Bye!</local-command-stdout>', pid('prompt-exit')),
     ])
     expect(texts(events)).toEqual(['/exit'])
+  })
+})
+
+describe('hosted sessions', () => {
+  const phone = { extra: { entrypoint: 'remote-control', promptSource: 'sdk' } }
+  const background = { extra: { entrypoint: 'sdk-cli', sessionKind: 'bg' } }
+
+  it('captures a Remote Control session: the prompt typed on the phone and the turn', async () => {
+    const events = await eventsOf([
+      humanPrompt(uuid(1), at(1), 'check the timer', phone),
+      assistantText(uuid(2), at(2), 'It runs.', { extra: { entrypoint: 'remote-control' } }),
+      turnEnd(uuid(3), at(3), { extra: { entrypoint: 'remote-control' } }),
+    ])
+    expect(events.map((e) => [e.type, e.payload])).toEqual([
+      ['user_prompt', { text: 'check the timer', transcript_line: 1 }],
+      ['assistant_turn', { text: 'It runs.', transcript_line: 2, tools: [] }],
+    ])
+  })
+
+  it('captures a background session whose entries carry an sdk entrypoint', async () => {
+    const events = await eventsOf([
+      humanPrompt(uuid(1), at(1), 'check the timer', { extra: { ...background.extra, promptSource: 'queued' } }),
+      assistantText(uuid(2), at(2), 'It runs.', background),
+      queuedPrompt(uuid(3), at(3), 'and the log', background),
+      turnEnd(uuid(4), at(4), background),
+    ])
+    expect(events.map((e) => e.type)).toEqual(['user_prompt', 'assistant_turn', 'user_prompt'])
+    expect(prompts(events)).toEqual([
+      { text: 'check the timer', transcript_line: 1 },
+      { text: 'and the log', transcript_line: 3 },
+    ])
+  })
+})
+
+describe('text the user did not type', () => {
+  const bg = { entrypoint: 'cli', sessionKind: 'bg' }
+  const logOf = (over: Partial<RelayLog>): RelayLog => ({ ...NO_RELAYS, ...over })
+  const relayedBy = (events: TranscriptEvent[]): unknown[] =>
+    events.filter((e) => e.type !== 'assistant_turn').map((e) => (e.payload as { relayed_by?: string }).relayed_by)
+
+  it.each(['textNotTyped', 'hostSaysNotTyped', 'fromConnector', 'mayNotBeTyped'])(
+    'marks a prompt whose entry says %s, on the entry or inside the queued attachment',
+    async (flag) => {
+      const queued = queuedPrompt(uuid(2), at(2), 'queued')
+      const events = await eventsOf([
+        humanPrompt(uuid(1), at(1), 'sent', { extra: { entrypoint: 'remote-control', promptSource: 'sdk', [flag]: true } }),
+        { ...queued, entrypoint: 'remote-control', attachment: { ...(queued.attachment as Entry), [flag]: true } },
+        humanPrompt(uuid(3), at(3), 'typed', { extra: { [flag]: false } }),
+      ])
+      expect(relayedBy(events)).toEqual(['remote-control', 'remote-control', undefined])
+    },
+  )
+
+  it('marks a flagged slash command, dialog answer and rejection', async () => {
+    const flagged = { extra: { entrypoint: 'remote-control', textNotTyped: true } }
+    const question = { question: 'Which port?' }
+    const events = await eventsOf([
+      slashCommand(uuid(1), at(1), '/review', 'src', flagged),
+      askCall(uuid(2), at(2), 'toolu_1', [question]),
+      askResult(uuid(3), at(3), 'toolu_1', [question], { answers: { 'Which port?': '8080' } }, flagged),
+      toolUse(uuid(4), at(4), 'toolu_2', 'Bash', { command: 'ls' }),
+      toolResult(uuid(5), at(5), 'toolu_2', 'no', { isError: true, toolDenialKind: 'user-rejected', userFeedback: 'use find', ...flagged }),
+    ])
+    expect(events.map((e) => e.type)).toEqual(['user_prompt', 'user_answer', 'user_prompt'])
+    expect(relayedBy(events)).toEqual(['remote-control', 'remote-control', 'remote-control'])
+  })
+
+  it('marks a background prompt the relay log holds, and leaves the one typed beside it', async () => {
+    const path = writeTranscript(dir, SESSION, [
+      humanPrompt(uuid(1), at(1), 'sent text', { extra: bg }),
+      turnEnd(uuid(2), at(2), { extra: bg }),
+      slashCommand(uuid(3), at(3), '/review', 'src  a', { extra: bg }),
+      turnEnd(uuid(4), at(4), { extra: bg }),
+      humanPrompt(uuid(5), at(5), 'typed text', { extra: bg }),
+    ])
+    const asked: [string, string, string][] = []
+    const relays = logOf({
+      hasPrompt: (text, timestamp, sessionId) => {
+        asked.push([text, timestamp, sessionId])
+        return text !== 'typed text'
+      },
+    })
+    const { events } = await read(path, null, false, relays)
+    expect(relayedBy(events)).toEqual(['relay-log', 'relay-log', undefined])
+    expect(asked).toEqual([
+      ['sent text', at(1), SESSION],
+      ['/review src  a', at(3), SESSION],
+      ['typed text', at(5), SESSION],
+    ])
+  })
+
+  it('marks a form answer the relay log holds, read from the call or, with the call lost, from the result', async () => {
+    const question = { question: 'Which port?' }
+    const answer = askResult(uuid(2), at(2), 'toolu_1', [question], { answers: { 'Which port?': '8080' } }, { extra: bg })
+    const relays = logOf({ hasForm: (id) => id === 'toolu_1' })
+    const known = writeTranscript(dir, SESSION, [askCall(uuid(1), at(1), 'toolu_1', [question], { extra: bg }), answer])
+    expect(relayedBy((await read(known, null, false, relays)).events)).toEqual(['relay-log'])
+    const lost = writeTranscript(dir, SESSION, [answer])
+    expect(relayedBy((await read(lost, null, false, relays)).events)).toEqual(['relay-log'])
+    expect(relayedBy((await read(lost)).events)).toEqual([undefined])
+  })
+
+  it('never takes an unflagged sdk prompt of a background session for typed text', async () => {
+    const events = await eventsOf([
+      humanPrompt(uuid(1), at(1), 'from a channel', { extra: { entrypoint: 'sdk-cli', sessionKind: 'bg', promptSource: 'sdk' } }),
+    ])
+    expect(relayedBy(events)).toEqual(['sdk'])
+  })
+
+  it('reads the relay log only for background sessions, and stops when it cannot be read', async () => {
+    const failing = { resolveProject: stubProject, relayLog: () => Promise.reject(new Error('unreadable')) }
+    const terminal = writeTranscript(dir, SESSION, [humanPrompt(uuid(1), at(1), 'typed')])
+    expect((await readTranscriptEvents(terminal, null, failing)).events).toHaveLength(1)
+    const hosted = writeTranscript(dir, SESSION, [humanPrompt(uuid(1), at(1), 'typed', { extra: bg })])
+    await expect(readTranscriptEvents(hosted, null, failing)).rejects.toThrow('unreadable')
   })
 })

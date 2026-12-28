@@ -16,6 +16,9 @@
  * - memory_items_trust_check under its earlier rule (every evidenced
  *   observation at trust 2) is replaced by the current one, which keeps an
  *   unverified evidenced observation at trust 3, and a second apply keeps it.
+ * - memory_items_kind_check and memory_items_speaker_check under their rules
+ *   from before relayed utterances, or with either one missing, become a fresh
+ *   database's rules, keeping the rows stored under the earlier ones.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { realPgImage, startRealPg, type RealPg } from './harness.js'
@@ -233,6 +236,88 @@ describe.skipIf(!realPgImage)('re-applying schema.sql over an earlier memory_ite
           `SELECT string_agg(trust::text, ',' ORDER BY trust) FROM public.memory_items WHERE class = 'observation';`,
         ),
       ).toBe('2,3')
+    },
+    TEST_TIMEOUT_MS,
+  )
+
+  const OLD_KIND_RULE = `CHECK (CASE class
+    WHEN 'utterance' THEN kind IN ('user_prompt', 'user_answer', 'assistant_turn')
+    WHEN 'mk_statement' THEN kind IN ('ruling', 'fact', 'correction')
+    WHEN 'observation' THEN kind IN ('fact', 'procedure', 'finding')
+    WHEN 'artifact' THEN kind IN ('commit', 'pr', 'ledger_decision', 'ledger_ruling', 'ruling_entry')
+    WHEN 'document_section' THEN kind IN ('note', 'plan_readme', 'plan_phase', 'plan_ledger', 'plan_ledger_log', 'finding', 'audit', 'research')
+    WHEN 'session_index' THEN kind IN ('session')
+    WHEN 'legacy' THEN kind IN ('legacy_episode', 'legacy_digest', 'legacy_fact')
+    ELSE false END)`
+  const OLD_SPEAKER_RULE = `CHECK (CASE class
+    WHEN 'utterance' THEN (CASE WHEN kind = 'assistant_turn' THEN speaker = 'assistant' ELSE speaker = 'mk' END)
+    WHEN 'mk_statement' THEN speaker = 'mk' WHEN 'observation' THEN speaker = 'assistant'
+    WHEN 'artifact' THEN speaker = 'artifact' WHEN 'document_section' THEN speaker = 'artifact'
+    WHEN 'session_index' THEN speaker = 'system'
+    WHEN 'legacy' THEN speaker IN ('mk', 'assistant', 'system', 'artifact')
+    ELSE false END)`
+
+  /** Both rules as Postgres prints them, or `missing`. */
+  const utteranceRules = (): Promise<string> =>
+    pg.psql(`
+      SELECT string_agg(n || ': ' || coalesce((SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+                                                WHERE c.conrelid = 'public.memory_items'::regclass AND c.conname = n), 'missing'),
+                        E'\n' ORDER BY n)
+        FROM unnest(ARRAY['memory_items_kind_check', 'memory_items_speaker_check']) AS n;`)
+
+  const utterance = (kind: string, speaker: string, trust: number, key: string): string => `
+    INSERT INTO public.memory_items (class, kind, speaker, trust, content, search_text, occurred_at, source)
+    VALUES ('utterance', '${kind}', '${speaker}', ${trust}, 'Check the timer.', 'Check the timer.', '2026-01-05T09:00:00Z',
+            jsonb_build_object('type', 'transcript', 'event_key', '${key}'));`
+  const outcome = (sql: string): Promise<string> => pg.psql(sql).then(() => 'accepted', String)
+
+  it(
+    'replaces the earlier utterance kind and speaker rules, so relayed text can be stored as the assistant\'s',
+    async () => {
+      // The table was created by this schema.sql, so its rules are a fresh database's.
+      const fresh = await utteranceRules()
+      expect(fresh).toContain('relayed_prompt')
+      await pg.psql(`
+        ALTER TABLE public.memory_items DROP CONSTRAINT memory_items_kind_check, DROP CONSTRAINT memory_items_speaker_check,
+          ADD CONSTRAINT memory_items_kind_check ${OLD_KIND_RULE},
+          ADD CONSTRAINT memory_items_speaker_check ${OLD_SPEAKER_RULE};`)
+      expect(await utteranceRules()).not.toBe(fresh)
+      for (const [kind, speaker, trust] of [['user_prompt', 'mk', 0], ['user_answer', 'mk', 0], ['assistant_turn', 'assistant', 3]] as const) {
+        expect(await outcome(utterance(kind, speaker, trust, `schema-upgrade:old-${kind}`))).toBe('accepted')
+      }
+      expect(await outcome(utterance('relayed_prompt', 'assistant', 3, 'schema-upgrade:relayed-before'))).toContain('memory_items_kind_check')
+
+      await pg.applySchema()
+      const dumpOnce = await pg.dumpSchema()
+      await pg.applySchema()
+      expect(await pg.dumpSchema()).toBe(dumpOnce)
+      expect(await utteranceRules()).toBe(fresh)
+      expect(
+        await pg.psql(`SELECT count(*) FROM public.memory_items WHERE source ->> 'event_key' LIKE 'schema-upgrade:old-%';`),
+      ).toBe('3')
+      expect(await outcome(utterance('relayed_prompt', 'assistant', 3, 'schema-upgrade:relayed'))).toBe('accepted')
+      expect(await outcome(utterance('relayed_answer', 'assistant', 3, 'schema-upgrade:relayed-answer'))).toBe('accepted')
+      expect(await outcome(utterance('relayed_prompt', 'mk', 0, 'schema-upgrade:relayed-mk'))).toContain('memory_items_speaker_check')
+      expect(await outcome(utterance('user_prompt', 'assistant', 3, 'schema-upgrade:typed-assistant'))).toContain('memory_items_speaker_check')
+    },
+    TEST_TIMEOUT_MS,
+  )
+
+  it.each([
+    ['the kind rule current and the speaker rule earlier', `DROP CONSTRAINT memory_items_speaker_check, ADD CONSTRAINT memory_items_speaker_check ${OLD_SPEAKER_RULE}`],
+    ['the speaker rule current and the kind rule earlier', `DROP CONSTRAINT memory_items_kind_check, ADD CONSTRAINT memory_items_kind_check ${OLD_KIND_RULE}`],
+    ['the speaker rule missing', 'DROP CONSTRAINT memory_items_speaker_check'],
+    ['both rules missing', 'DROP CONSTRAINT memory_items_kind_check, DROP CONSTRAINT memory_items_speaker_check'],
+  ])(
+    'brings each utterance rule to the current one on its own, from %s',
+    async (_name, change) => {
+      const fresh = await utteranceRules()
+      // An earlier rule cannot hold the relayed rows the test before this one stored.
+      await pg.psql(`DELETE FROM public.memory_items WHERE kind IN ('relayed_prompt', 'relayed_answer');`)
+      await pg.psql(`ALTER TABLE public.memory_items ${change};`)
+      expect(await utteranceRules()).not.toBe(fresh)
+      await pg.applySchema()
+      expect(await utteranceRules()).toBe(fresh)
     },
     TEST_TIMEOUT_MS,
   )

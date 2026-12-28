@@ -556,6 +556,7 @@ CREATE OR REPLACE FUNCTION public.engram_item_candidates_validate(p_embedding pu
 DECLARE
   c_vocabulary CONSTANT text[] := ARRAY[
     'utterance:user_prompt', 'utterance:user_answer', 'utterance:assistant_turn',
+    'utterance:relayed_prompt', 'utterance:relayed_answer',
     'mk_statement:ruling', 'mk_statement:fact', 'mk_statement:correction',
     'observation:fact', 'observation:procedure', 'observation:finding',
     'artifact:commit', 'artifact:pr', 'artifact:ledger_decision', 'artifact:ledger_ruling', 'artifact:ruling_entry',
@@ -566,7 +567,7 @@ DECLARE
     'legacy:legacy_episode', 'legacy:legacy_digest', 'legacy:legacy_fact'
   ];
   c_history CONSTANT text[] := ARRAY[
-    'utterance:assistant_turn', 'artifact:commit', 'artifact:pr', 'document_section:plan_ledger_log',
+    'utterance:assistant_turn', 'utterance:relayed_prompt', 'utterance:relayed_answer', 'artifact:commit', 'artifact:pr', 'document_section:plan_ledger_log',
     'session_index:session'
   ];
   c_dimensions CONSTANT integer := 1536;

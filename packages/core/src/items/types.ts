@@ -18,7 +18,7 @@ export type ItemClass = (typeof ITEM_CLASSES)[number]
 
 /** The kinds each class allows, in the order the kind CHECK lists them. */
 export const ITEM_KINDS = {
-  utterance: ['user_prompt', 'user_answer', 'assistant_turn'],
+  utterance: ['user_prompt', 'user_answer', 'assistant_turn', 'relayed_prompt', 'relayed_answer'],
   mk_statement: ['ruling', 'fact', 'correction'],
   observation: ['fact', 'procedure', 'finding'],
   artifact: ['commit', 'pr', 'ledger_decision', 'ledger_ruling', 'ruling_entry'],

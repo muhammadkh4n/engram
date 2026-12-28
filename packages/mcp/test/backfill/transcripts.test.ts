@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runBackfillCli } from '../../src/backfill/engram-backfill-cli.js'
 import { drainSpool } from '../../src/capture/spool-drain.js'
+import { relayTextHash } from '../../src/capture/relay-log.js'
 import { spoolTranscript } from '../../src/capture/spool-transcript.js'
 import { type CaptureStub, type CaptureStubReply, type CaptureStubRequest, startCaptureStub } from '../capture/stub-server.js'
 import { assistantText, at, humanPrompt, turnEnd, uuid, writeTranscript } from '../capture/transcripts.js'
@@ -160,6 +161,33 @@ describe('engram-backfill transcripts', () => {
     expect(second.code).toBe(0)
     expect(stub.received.length).toBe(sentBefore)
     expect(JSON.parse(second.out)).toMatchObject({ accepted: 0, duplicates: 0, events: {}, files: { skipped_unchanged: 1 } })
+  })
+
+  it('marks a background prompt a program on this machine recorded as relayed, from the relay log under HOME', async () => {
+    const bg = { cwd: GONE_CWD, extra: { entrypoint: 'cli', sessionKind: 'bg' } }
+    const path = writeTranscript(sessionDir, SESSION, [
+      humanPrompt(uuid(1), at(0), 'Run the nightly report', bg),
+      assistantText(uuid(2), at(5), 'Ran it.', bg),
+      turnEnd(uuid(3), at(6), bg),
+      humanPrompt(uuid(4), at(60), 'ok', bg),
+      assistantText(uuid(5), at(65), 'Done.', bg),
+      turnEnd(uuid(6), at(66), bg),
+    ])
+    const mtime = (Date.now() - 2 * HOUR_MS) / 1000
+    utimesSync(path, mtime, mtime)
+    mkdirSync(join(home, '.engram'), { recursive: true })
+    writeFileSync(
+      join(home, '.engram', 'relayed.jsonl'),
+      `${JSON.stringify({ v: 1, at: at(0), text_sha256: relayTextHash('Run the nightly report') })}\n`,
+    )
+
+    const run = await backfill('--apply')
+
+    expect(run.code).toBe(0)
+    expect(sentEvents().filter((e) => e.type === 'user_prompt').map((e) => e.payload)).toEqual([
+      expect.objectContaining({ text: 'Run the nightly report', relayed_by: 'relay-log' }),
+      expect.not.objectContaining({ relayed_by: expect.anything() }),
+    ])
   })
 
   it('resolves the project of a working directory that no longer exists', async () => {

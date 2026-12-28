@@ -102,6 +102,8 @@ const HISTORY_PAIRS = [
   'document_section:plan_ledger_log',
   'session_index:session',
   'utterance:assistant_turn',
+  'utterance:relayed_answer',
+  'utterance:relayed_prompt',
 ]
 
 interface FunctionText {

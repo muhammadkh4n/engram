@@ -371,3 +371,18 @@ describe('readyForRoute', () => {
     expect(!check.ok && check.reason).toMatch(/exceeds .* bytes/)
   })
 })
+
+describe('a relayed answer', () => {
+  it('stays marked when scrubbing rebuilds it and fitting cuts it', async () => {
+    const question = { question: 'Which port?' }
+    const long = 'a '.repeat(USER_PROMPT_TEXT_MAX_CHARS)
+    const path = writeTranscript(transcripts, SESSION, [
+      askCall(uuid(1), at(1), 'toolu_1', [question]),
+      askResult(uuid(2), at(2), 'toolu_1', [question], { answers: { 'Which port?': `${SECRET} ${long}` } }, { extra: { textNotTyped: true } }),
+    ])
+    await spoolTranscript(path, { env })
+    const [answer] = spooled().filter((e) => e.type === 'user_answer')
+    expect(answer!.payload).toMatchObject({ truncated: true, relayed_by: 'remote-control' })
+    expect(JSON.stringify(answer!.payload)).toContain(PLACEHOLDER)
+  }, 60_000)
+})
