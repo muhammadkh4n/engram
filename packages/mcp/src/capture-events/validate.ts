@@ -70,6 +70,7 @@ import {
   REGISTER_TRIGGER_ITEM_MAX_CHARS,
   REGISTER_VERIFIED_MAX_CHARS,
   SESSION_REASON_MAX_CHARS,
+  RELAYED_BY,
   USER_PROMPT_TEXT_MAX_CHARS,
   USER_ANSWER_HEADER_MAX_CHARS,
   USER_ANSWER_OPTIONS_MAX,
@@ -93,6 +94,7 @@ import {
   type Rejection,
   type SessionMarkerPayload,
   type UserAnswerPayload,
+  type RelayedBy,
   type UserPromptPayload,
   type ValidEvent,
 } from './contract.js'
@@ -481,8 +483,13 @@ function parseOrigin(value: unknown, occurredMs: number): PromptOrigin {
   return fail(`${path}.type`, 'must be one of history, legacy')
 }
 
+/** The `relayed_by` of a prompt or an answer, as an object to spread; empty when it has none. */
+function relayedBy(value: unknown): { relayed_by?: RelayedBy } {
+  return value === undefined ? {} : { relayed_by: oneOf(value, 'payload.relayed_by', RELAYED_BY) }
+}
+
 function parseUserPrompt(value: unknown, occurredMs: number): UserPromptPayload {
-  const p = object(value, 'payload', ['text', 'transcript_line'], ['truncated', 'origin'])
+  const p = object(value, 'payload', ['text', 'transcript_line'], ['truncated', 'origin', 'relayed_by'])
   const text = string(p.text, 'payload.text', { max: Infinity, notBlank: true })
   // Only the head is stored, and the stored text must not be blank either.
   if (text.length > USER_PROMPT_TEXT_MAX_CHARS && cutWholeChars(text, USER_PROMPT_TEXT_MAX_CHARS).trim().length === 0) {
@@ -499,6 +506,7 @@ function parseUserPrompt(value: unknown, occurredMs: number): UserPromptPayload 
     ...(p.truncated === true ? { truncated: true as const } : {}),
     transcript_line: transcriptLine,
     ...(origin ? { origin } : {}),
+    ...relayedBy(p.relayed_by),
   }
 }
 
@@ -530,7 +538,7 @@ function parseQuestionMap(value: unknown, path: string, questionTexts: Set<strin
 }
 
 function parseUserAnswer(value: unknown): UserAnswerPayload {
-  const p = object(value, 'payload', ['questions', 'answers', 'transcript_line'], ['notes', 'response', 'truncated'])
+  const p = object(value, 'payload', ['questions', 'answers', 'transcript_line'], ['notes', 'response', 'truncated', 'relayed_by'])
   const questions = array(p.questions, 'payload.questions', USER_ANSWER_QUESTIONS_MIN, USER_ANSWER_QUESTIONS_MAX).map(
     (v, i) => parseQuestion(v, `payload.questions[${i}]`),
   )
@@ -556,6 +564,7 @@ function parseUserAnswer(value: unknown): UserAnswerPayload {
     ...(response !== undefined ? { response } : {}),
     ...(p.truncated === true ? { truncated: true as const } : {}),
     transcript_line: transcriptLine,
+    ...relayedBy(p.relayed_by),
   }
 }
 

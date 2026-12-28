@@ -188,6 +188,7 @@ function clipAnswer(event: CaptureEventOf<'user_answer'>): CaptureEvent {
     ...(response !== undefined ? { response } : {}),
     ...(truncated ? { truncated: true as const } : {}),
     transcript_line: p.transcript_line,
+    ...(p.relayed_by !== undefined ? { relayed_by: p.relayed_by } : {}),
   }
   return { ...event, payload }
 }

@@ -9,9 +9,16 @@
  * Commands:
  *   - transcripts: every Claude Code main-session transcript under
  *     `--projects-dir`, oldest first, from the backfill's own cursor. Files
- *     modified in the last hour are left to live capture.
+ *     modified in the last hour are left to live capture. A background
+ *     session's prompts are checked against the relay log of the machine
+ *     that wrote them: `--relay-log`, else ~/.engram/relayed.jsonl when the
+ *     directory is this machine's ~/.claude/projects; a background transcript
+ *     from any other directory without `--relay-log` stops the run.
  *   - history: the prompts in `--history-file` of every session that has no
- *     transcript left, pastes put back; a bang command is not a prompt.
+ *     transcript left, pastes put back; a bang command is not a prompt. Each
+ *     is checked against the relay log of the machine that wrote the file:
+ *     `--relay-log`, which a history file other than ~/.claude/history.jsonl
+ *     needs, else ~/.engram/relayed.jsonl.
  *   - git: the user's non-merge commits on each registered repository's
  *     default branch, each built as the post-commit hook builds it.
  *   - legacy-copy (on the server, SUPABASE_URL, SUPABASE_KEY,
@@ -43,8 +50,8 @@
  * event it already holds and reports it as a duplicate.
  *
  * Usage:
- *   engram-backfill transcripts [--projects-dir DIR] [--overrides FILE] [sending flags] [--apply] [--json]
- *   engram-backfill history [--history-file FILE] [--projects-dir DIR] [--overrides FILE] [sending flags] [--apply] [--json]
+ *   engram-backfill transcripts [--projects-dir DIR] [--relay-log FILE] [--overrides FILE] [sending flags] [--apply] [--json]
+ *   engram-backfill history [--history-file FILE] [--relay-log FILE] [--projects-dir DIR] [--overrides FILE] [sending flags] [--apply] [--json]
  *   engram-backfill git (--repo DIR | --repos-under DIR)... [--author-email EMAIL]... [--since ISO] [sending flags] [--apply] [--json]
  *   engram-backfill legacy-copy --plan --map-out FILE [--registry FILE] [--overrides FILE] [--json]
  *   engram-backfill legacy-copy --map FILE [--registry FILE] [--apply] [--json]
@@ -62,9 +69,9 @@
  */
 
 import { exitWhenFlushed } from '../cli-exit.js'
-import { promises as fs, readFileSync } from 'node:fs'
+import { constants as fsConstants, promises as fs, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { PostgrestClient } from '@supabase/postgrest-js'
 import { defaultSecretRegistry, type SecretRegistryStatus } from '@engram-mem/core'
 import { openaiIntelligence } from '@engram-mem/openai'
@@ -77,6 +84,7 @@ import { postgrestReportStore } from './report-store.js'
 import type { ProjectRegistry } from '../capture-events/project-registry.js'
 import { captureEventsEndpoint } from '../capture/endpoint.js'
 import { captureClientInfo } from '../capture/events.js'
+import { relayLogPath, type RelayLogSource } from '../capture/relay-log.js'
 import { isEntryPoint } from '../ingest/entry-point.js'
 import { openPrivateHandle } from '../ingest/private-files.js'
 import { type GitSummary, runGit } from './git.js'
@@ -132,6 +140,7 @@ export interface BackfillCliArgs {
   stateDir: string | null
   overrides: string | null
   projectsDir: string | null
+  relayLog: string | null
   historyFile: string | null
   since: string | null
   repos: string[]
@@ -150,8 +159,10 @@ export class UsageError extends Error {}
 
 const USAGE =
   'engram-backfill — replay past sessions through the capture route (dry run by default)\n' +
-  '  engram-backfill transcripts [--projects-dir DIR] [--overrides FILE] [sending flags] [--apply] [--json]\n' +
-  '  engram-backfill history [--history-file FILE] [--projects-dir DIR] [--overrides FILE] [sending flags] [--apply] [--json]\n' +
+  '  engram-backfill transcripts [--projects-dir DIR] [--relay-log FILE] [--overrides FILE] [sending flags] [--apply]\n' +
+  '                              [--json]\n' +
+  '  engram-backfill history [--history-file FILE] [--relay-log FILE] [--projects-dir DIR] [--overrides FILE]\n' +
+  '                          [sending flags] [--apply] [--json]\n' +
   '  engram-backfill git (--repo DIR | --repos-under DIR)... [--author-email EMAIL]... [--since ISO] [sending flags]\n' +
   '                      [--apply] [--json]\n' +
   '  Commands:\n' +
@@ -173,9 +184,13 @@ const USAGE =
   '  --state-dir DIR      cursors, spool and state (default ~/.engram/backfill/<12 hex of the endpoint>/)\n' +
   '  transcripts:\n' +
   '  --projects-dir DIR   default ~/.claude/projects\n' +
+  '  --relay-log FILE     the relay log of the machine that wrote the transcripts (default ~/.engram/relayed.jsonl,\n' +
+  '                       only for ~/.claude/projects); a background transcript from another directory needs it\n' +
   '  --overrides FILE     JSON object: raw project value -> project name or null\n' +
   '  history:\n' +
   '  --history-file FILE  default ~/.claude/history.jsonl; pastes stored by hash are read from its paste-cache/\n' +
+  '  --relay-log FILE     the relay log of the machine that wrote the history file (default ~/.engram/relayed.jsonl,\n' +
+  '                       only for ~/.claude/history.jsonl, which another history file needs)\n' +
   '  --projects-dir DIR   the transcripts that decide which sessions are covered (default ~/.claude/projects)\n' +
   '  --overrides FILE     as for transcripts\n' +
   '  git:\n' +
@@ -209,6 +224,7 @@ const VALUE_FLAGS = {
   '--state-dir': 'stateDir',
   '--overrides': 'overrides',
   '--projects-dir': 'projectsDir',
+  '--relay-log': 'relayLog',
   '--history-file': 'historyFile',
   '--since': 'since',
   '--map': 'map',
@@ -227,8 +243,8 @@ const SWITCH_FLAGS = ['--apply', '--json', '--plan', '--salvage']
 
 /** The flags each command takes; another command's flag is a usage error, not silently ignored. */
 const COMMAND_FLAGS: Record<BackfillCommand, ReadonlySet<string>> = {
-  transcripts: new Set([...SENDING_FLAGS, '--projects-dir', '--overrides']),
-  history: new Set([...SENDING_FLAGS, '--history-file', '--projects-dir', '--overrides']),
+  transcripts: new Set([...SENDING_FLAGS, '--projects-dir', '--relay-log', '--overrides']),
+  history: new Set([...SENDING_FLAGS, '--history-file', '--relay-log', '--projects-dir', '--overrides']),
   git: new Set([...SENDING_FLAGS, '--repo', '--repos-under', '--author-email', '--since']),
   'legacy-copy': new Set(['--plan', '--map-out', '--map', '--registry', '--overrides', '--apply', '--json']),
   'legacy-utterances': new Set(['--target', '--token-file', '--state-dir', '--apply', '--json']),
@@ -263,6 +279,7 @@ export function parseBackfillCliArgs(argv: readonly string[]): BackfillCliArgs |
     stateDir: null,
     overrides: null,
     projectsDir: null,
+    relayLog: null,
     historyFile: null,
     since: null,
     repos: [],
@@ -405,16 +422,52 @@ interface CommandContext {
   log: (line: string) => void
 }
 
-function runSource(args: BackfillCliArgs, ctx: CommandContext, send: SendTarget | undefined): Promise<BackfillSummary> {
+/** The path with its links resolved, or resolved as text when it does not exist. */
+async function canonicalPath(path: string): Promise<string> {
+  try {
+    return await fs.realpath(path)
+  } catch {
+    return resolve(path)
+  }
+}
+
+/**
+ * The relay log that says which prompts a program sent: the one named, else this machine's own,
+ * but only when `read` is this machine's own `ownPath`. What was copied from another machine was
+ * sent to by that machine's programs, so this one's log says nothing about it: null then.
+ */
+async function relayLogFor(args: BackfillCliArgs, env: Env, read: string, ownPath: string): Promise<RelayLogSource | null> {
+  if (args.relayLog !== null) {
+    const named = expandHome(args.relayLog, env)
+    try {
+      await fs.access(named, fsConstants.R_OK)
+      if (!(await fs.stat(named)).isFile()) throw new Error('not a file')
+    } catch {
+      throw new UsageError(`--relay-log ${named} is not a file that can be read`)
+    }
+    return { path: named, mustExist: true }
+  }
+  const own = (await canonicalPath(read)) === (await canonicalPath(ownPath))
+  return own ? { path: relayLogPath(env), mustExist: false } : null
+}
+
+async function runSource(args: BackfillCliArgs, ctx: CommandContext, send: SendTarget | undefined): Promise<BackfillSummary> {
   const home = ctx.env.HOME || homedir()
   const projectsDir = args.projectsDir ? expandHome(args.projectsDir, ctx.env) : join(home, '.claude', 'projects')
   const common = { env: ctx.env, log: ctx.log, ...(send ? { send } : {}) }
   if (args.command === 'transcripts') {
-    return runTranscripts({ ...common, projectsDir, registry: ctx.registry, resolver: ctx.resolver, paths: ctx.paths })
+    const relayLog = await relayLogFor(args, ctx.env, projectsDir, join(home, '.claude', 'projects'))
+    return runTranscripts({ ...common, projectsDir, relayLog, registry: ctx.registry, resolver: ctx.resolver, paths: ctx.paths })
   }
   if (args.command === 'history') {
     const historyFile = args.historyFile ? expandHome(args.historyFile, ctx.env) : join(home, '.claude', 'history.jsonl')
-    return runHistory({ ...common, historyFile, projectsDir, resolver: ctx.resolver })
+    const relayLog = await relayLogFor(args, ctx.env, historyFile, join(home, '.claude', 'history.jsonl'))
+    if (relayLog === null) {
+      throw new UsageError(
+        `${historyFile} is not this machine's history, so its prompts need the relay log of the machine that wrote it: pass --relay-log`,
+      )
+    }
+    return runHistory({ ...common, historyFile, projectsDir, relayLog, resolver: ctx.resolver })
   }
   return runGit({
     ...common,

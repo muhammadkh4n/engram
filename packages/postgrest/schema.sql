@@ -1284,7 +1284,8 @@ CREATE TABLE IF NOT EXISTS public.memory_projects (
 --
 -- Class rules, one CHECK each:
 -- - utterance: what was said in a session. MK's prompts and answers are
---   trust 0; assistant turns are trust 3.
+--   trust 0; assistant turns are trust 3, and so are relayed prompts and
+--   answers, which another program sent as if MK had typed them.
 -- - mk_statement: an exact quote of MK, trust 0. It needs a subject and a
 --   non-empty lineage (the utterances it was quoted from).
 -- - observation: written by the assistant; trust 2 when the writer verified
@@ -1335,7 +1336,7 @@ CREATE TABLE IF NOT EXISTS public.memory_items (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT memory_items_class_check CHECK (class IN ('utterance', 'mk_statement', 'observation', 'artifact', 'document_section', 'session_index', 'legacy')),
     CONSTRAINT memory_items_kind_check CHECK (CASE class
-        WHEN 'utterance' THEN kind IN ('user_prompt', 'user_answer', 'assistant_turn')
+        WHEN 'utterance' THEN kind IN ('user_prompt', 'user_answer', 'assistant_turn', 'relayed_prompt', 'relayed_answer')
         WHEN 'mk_statement' THEN kind IN ('ruling', 'fact', 'correction')
         WHEN 'observation' THEN kind IN ('fact', 'procedure', 'finding')
         WHEN 'artifact' THEN kind IN ('commit', 'pr', 'ledger_decision', 'ledger_ruling', 'ruling_entry')
@@ -1344,7 +1345,7 @@ CREATE TABLE IF NOT EXISTS public.memory_items (
         WHEN 'legacy' THEN kind IN ('legacy_episode', 'legacy_digest', 'legacy_fact')
         ELSE false END),
     CONSTRAINT memory_items_speaker_check CHECK (CASE class
-        WHEN 'utterance' THEN (CASE WHEN kind = 'assistant_turn' THEN speaker = 'assistant' ELSE speaker = 'mk' END)
+        WHEN 'utterance' THEN (CASE WHEN kind IN ('user_prompt', 'user_answer') THEN speaker = 'mk' ELSE speaker = 'assistant' END)
         WHEN 'mk_statement' THEN speaker = 'mk'
         WHEN 'observation' THEN speaker = 'assistant'
         WHEN 'artifact' THEN speaker = 'artifact'
@@ -1698,6 +1699,59 @@ DO $$ BEGIN
         WHEN 'session_index' THEN 1
         WHEN 'legacy' THEN 3
         ELSE -1 END);
+  END IF;
+END $$;
+
+
+--
+-- memory_items_kind_check and memory_items_speaker_check once knew no relayed
+-- utterances: text another program sent as the user's, stored as the
+-- assistant's. A database created under those rules gets the current ones
+-- here; the same expressions are in CREATE TABLE above. Each rule is replaced
+-- on its own when it is missing or lacks the kind that marks the current
+-- version, so a database that has one current rule and one old one still ends
+-- with both. The new rules accept every row the old ones did. The block runs
+-- in one transaction, so no write sees a table without either rule.
+--
+
+DO $$
+DECLARE
+  v_kind_current boolean;
+  v_speaker_current boolean;
+BEGIN
+  SELECT coalesce(bool_or(position('relayed_prompt' IN pg_get_constraintdef(oid)) > 0), false)
+    INTO v_kind_current
+    FROM pg_constraint
+   WHERE conrelid = 'public.memory_items'::regclass AND conname = 'memory_items_kind_check';
+  SELECT coalesce(bool_or(position('user_prompt' IN pg_get_constraintdef(oid)) > 0), false)
+    INTO v_speaker_current
+    FROM pg_constraint
+   WHERE conrelid = 'public.memory_items'::regclass AND conname = 'memory_items_speaker_check';
+  IF NOT v_kind_current THEN
+    ALTER TABLE ONLY public.memory_items
+      DROP CONSTRAINT IF EXISTS memory_items_kind_check,
+      ADD CONSTRAINT memory_items_kind_check CHECK (CASE class
+        WHEN 'utterance' THEN kind IN ('user_prompt', 'user_answer', 'assistant_turn', 'relayed_prompt', 'relayed_answer')
+        WHEN 'mk_statement' THEN kind IN ('ruling', 'fact', 'correction')
+        WHEN 'observation' THEN kind IN ('fact', 'procedure', 'finding')
+        WHEN 'artifact' THEN kind IN ('commit', 'pr', 'ledger_decision', 'ledger_ruling', 'ruling_entry')
+        WHEN 'document_section' THEN kind IN ('note', 'plan_readme', 'plan_phase', 'plan_ledger', 'plan_ledger_log', 'finding', 'audit', 'research')
+        WHEN 'session_index' THEN kind IN ('session')
+        WHEN 'legacy' THEN kind IN ('legacy_episode', 'legacy_digest', 'legacy_fact')
+        ELSE false END);
+  END IF;
+  IF NOT v_speaker_current THEN
+    ALTER TABLE ONLY public.memory_items
+      DROP CONSTRAINT IF EXISTS memory_items_speaker_check,
+      ADD CONSTRAINT memory_items_speaker_check CHECK (CASE class
+        WHEN 'utterance' THEN (CASE WHEN kind IN ('user_prompt', 'user_answer') THEN speaker = 'mk' ELSE speaker = 'assistant' END)
+        WHEN 'mk_statement' THEN speaker = 'mk'
+        WHEN 'observation' THEN speaker = 'assistant'
+        WHEN 'artifact' THEN speaker = 'artifact'
+        WHEN 'document_section' THEN speaker = 'artifact'
+        WHEN 'session_index' THEN speaker = 'system'
+        WHEN 'legacy' THEN speaker IN ('mk', 'assistant', 'system', 'artifact')
+        ELSE false END);
   END IF;
 END $$;
 
@@ -4667,10 +4721,11 @@ BEGIN
       CASE e.type
       WHEN 'user_prompt' THEN
         v_class := 'utterance';
-        v_kind := 'user_prompt';
+        v_kind := CASE WHEN p ? 'relayed_by' THEN 'relayed_prompt' ELSE 'user_prompt' END;
         v_content := p ->> 'text';
         v_search := v_content;
-        v_source := jsonb_build_object('type', 'transcript', 'line', p -> 'transcript_line', 'truncated', p -> 'truncated');
+        v_source := jsonb_build_object('type', 'transcript', 'line', p -> 'transcript_line', 'truncated', p -> 'truncated',
+                                       'relayed_by', p -> 'relayed_by');
         IF jsonb_typeof(p -> 'origin') = 'object' THEN
           v_source := v_source || jsonb_build_object('type', p -> 'origin' -> 'type', 'origin', p -> 'origin');
           IF (p -> 'origin' ->> 'type') = 'history' THEN
@@ -4685,8 +4740,8 @@ BEGIN
 
       WHEN 'user_answer' THEN
         v_class := 'utterance';
-        v_kind := 'user_answer';
-        -- MK's words only: per question its answer and note, then the reply.
+        v_kind := CASE WHEN p ? 'relayed_by' THEN 'relayed_answer' ELSE 'user_answer' END;
+        -- What was answered only: per question its answer and note, then the reply.
         SELECT string_agg(b.block, E'\n\n' ORDER BY b.n) INTO v_content
           FROM (SELECT q.n, concat_ws(E'\n', CASE WHEN a.answer ~ '\S' THEN a.answer END,
                                              CASE WHEN a.note ~ '\S' THEN a.note END) AS block
@@ -4717,7 +4772,8 @@ BEGIN
                 UNION ALL
                 SELECT 2147483647, CASE WHEN (p ->> 'response') ~ '\S' THEN 'Response: ' || (p ->> 'response') END) AS b
          WHERE b.block <> '';
-        v_source := jsonb_build_object('type', 'transcript', 'line', p -> 'transcript_line', 'truncated', p -> 'truncated');
+        v_source := jsonb_build_object('type', 'transcript', 'line', p -> 'transcript_line', 'truncated', p -> 'truncated',
+                                       'relayed_by', p -> 'relayed_by');
 
       WHEN 'assistant_turn' THEN
         v_class := 'utterance';
@@ -4817,8 +4873,8 @@ BEGIN
           class, kind, speaker, trust, project_id, workspace_id, plan_slug, session_id,
           content, search_text, context, occurred_at, source, lineage)
         VALUES (v_class, v_kind,
-                CASE WHEN v_class = 'artifact' THEN 'artifact' WHEN v_kind = 'assistant_turn' THEN 'assistant' ELSE 'mk' END,
-                CASE WHEN v_class = 'artifact' THEN 1 WHEN v_kind = 'assistant_turn' THEN 3 ELSE 0 END,
+                CASE WHEN v_class = 'artifact' THEN 'artifact' WHEN v_kind IN ('user_prompt', 'user_answer') THEN 'mk' ELSE 'assistant' END,
+                CASE WHEN v_class = 'artifact' THEN 1 WHEN v_kind IN ('user_prompt', 'user_answer') THEN 0 ELSE 3 END,
                 e.project ->> 'id', e.project ->> 'workspace', v_plan, e.session_id,
                 v_content, v_search, v_context, e.occurred_at, v_source, v_lineage)
         ON CONFLICT ((source ->> 'event_key')) WHERE (source ? 'event_key') DO NOTHING
@@ -5969,10 +6025,13 @@ BEGIN
      WHERE g.anchor_id = a.id;
   END IF;
 
+  -- The items this utterance may answer are those briefings showed the session
+  -- since the previous prompt or answer, MK's or one another program sent: a
+  -- briefing shown for a relayed prompt belongs to that prompt's exchange.
   IF a.kind IN ('user_prompt', 'user_answer') AND a.session_id IS NOT NULL THEN
     SELECT max(p.occurred_at) INTO v_prev
       FROM public.memory_items p
-     WHERE p.class = 'utterance' AND p.kind IN ('user_prompt', 'user_answer')
+     WHERE p.class = 'utterance' AND p.kind IN ('user_prompt', 'user_answer', 'relayed_prompt', 'relayed_answer')
        AND p.session_id = a.session_id AND (p.occurred_at, p.id) < (a.occurred_at, a.id);
     SELECT coalesce(jsonb_agg(jsonb_build_object(
              'id', i.id, 'class', i.class, 'kind', i.kind, 'subject_id', i.subject_id, 'subject_label', sj.label,

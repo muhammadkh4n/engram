@@ -30,7 +30,7 @@ describe('item vocabularies', () => {
 
   it('gives each class its kinds in the class-rules order', () => {
     expect(ITEM_KINDS).toEqual({
-      utterance: ['user_prompt', 'user_answer', 'assistant_turn'],
+      utterance: ['user_prompt', 'user_answer', 'assistant_turn', 'relayed_prompt', 'relayed_answer'],
       mk_statement: ['ruling', 'fact', 'correction'],
       observation: ['fact', 'procedure', 'finding'],
       artifact: ['commit', 'pr', 'ledger_decision', 'ledger_ruling', 'ruling_entry'],

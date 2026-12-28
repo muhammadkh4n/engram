@@ -20,7 +20,15 @@ export const DEFAULT_RECALL_CLASSES: readonly ItemClass[] = [
  * `includeHistory`. The candidate statement refuses them otherwise, with the
  * same list.
  */
-export const HISTORY_KINDS: readonly ItemKind[] = ['assistant_turn', 'commit', 'pr', 'plan_ledger_log', 'session']
+export const HISTORY_KINDS: readonly ItemKind[] = [
+  'assistant_turn',
+  'relayed_prompt',
+  'relayed_answer',
+  'commit',
+  'pr',
+  'plan_ledger_log',
+  'session',
+]
 export const HISTORY_CLASSES: readonly ItemClass[] = ['session_index']
 
 /**

@@ -82,7 +82,7 @@ const PARITY: Record<string, Parity> = {
   },
   'memory_items.memory_items_assistant_check': {
     def: '4e75aea4160d',
-    unreachable: 'class and speaker are literals per event type; only assistant_turn has the assistant speak, as an utterance',
+    unreachable: 'class and speaker are literals per event type; only assistant_turn and relayed text have the assistant speak, as an utterance',
   },
   'memory_items.memory_items_class_check': { def: 'ad72151a926c', unreachable: 'class is a literal per event type' },
   'memory_items.memory_items_content_hash_check': {
@@ -119,7 +119,7 @@ const PARITY: Record<string, Parity> = {
     ],
     unreachable: 'project_id and workspace_id come from the project registry, synced through memory_projects_id_check',
   },
-  'memory_items.memory_items_kind_check': { def: '661ab4fe610e', unreachable: 'kind is a literal per event type' },
+  'memory_items.memory_items_kind_check': { def: '1116683bcac1', unreachable: 'kind is a literal per event type' },
   'memory_items.memory_items_lineage_self_check': {
     def: '7d2c0c14f26a',
     refusedBy: [
@@ -182,7 +182,7 @@ const PARITY: Record<string, Parity> = {
     unreachable:
       'version_of is register:<id> with the id at most 64 chars, or ledger-decision:<plan>:<id> with a bounded slug and id, both far under 512',
   },
-  'memory_items.memory_items_speaker_check': { def: '44eaceb5e657', unreachable: 'speaker is a literal per event type' },
+  'memory_items.memory_items_speaker_check': { def: 'fc315fc5e445', unreachable: 'speaker is a literal per event type' },
   'memory_items.memory_items_statement_lineage_check': {
     def: '58a5cc7988b1',
     unreachable: 'materialize inserts no mk_statement',

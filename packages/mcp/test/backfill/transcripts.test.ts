@@ -1,9 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runBackfillCli } from '../../src/backfill/engram-backfill-cli.js'
 import { drainSpool } from '../../src/capture/spool-drain.js'
+import { relayTextHash } from '../../src/capture/relay-log.js'
 import { spoolTranscript } from '../../src/capture/spool-transcript.js'
 import { type CaptureStub, type CaptureStubReply, type CaptureStubRequest, startCaptureStub } from '../capture/stub-server.js'
 import { assistantText, at, humanPrompt, turnEnd, uuid, writeTranscript } from '../capture/transcripts.js'
@@ -100,6 +101,22 @@ function writeSession(dir: string, sessionId: string, ageMs = 2 * HOUR_MS): stri
   return path
 }
 
+/** A background session: a prompt a program may have sent, then a typed one. */
+function writeBackgroundSession(dir: string): string {
+  const bg = { cwd: GONE_CWD, extra: { entrypoint: 'cli', sessionKind: 'bg' } }
+  const path = writeTranscript(dir, SESSION, [
+    humanPrompt(uuid(1), at(0), 'Run the nightly report', bg),
+    assistantText(uuid(2), at(5), 'Ran it.', bg),
+    turnEnd(uuid(3), at(6), bg),
+    humanPrompt(uuid(4), at(60), 'ok', bg),
+    assistantText(uuid(5), at(65), 'Done.', bg),
+    turnEnd(uuid(6), at(66), bg),
+  ])
+  const mtime = (Date.now() - 2 * HOUR_MS) / 1000
+  utimesSync(path, mtime, mtime)
+  return path
+}
+
 async function backfill(...extra: string[]): Promise<{ code: number; out: string; err: string }> {
   let out = ''
   let err = ''
@@ -160,6 +177,122 @@ describe('engram-backfill transcripts', () => {
     expect(second.code).toBe(0)
     expect(stub.received.length).toBe(sentBefore)
     expect(JSON.parse(second.out)).toMatchObject({ accepted: 0, duplicates: 0, events: {}, files: { skipped_unchanged: 1 } })
+  })
+
+  it('marks a background prompt a program on this machine recorded as relayed, from the relay log under HOME', async () => {
+    writeBackgroundSession(sessionDir)
+    mkdirSync(join(home, '.engram'), { recursive: true })
+    writeFileSync(
+      join(home, '.engram', 'relayed.jsonl'),
+      `${JSON.stringify({ v: 1, at: at(0), text_sha256: relayTextHash('Run the nightly report') })}\n`,
+    )
+
+    const run = await backfill('--apply')
+
+    expect(run.code).toBe(0)
+    expect(sentEvents().filter((e) => e.type === 'user_prompt').map((e) => e.payload)).toEqual([
+      expect.objectContaining({ text: 'Run the nightly report', relayed_by: 'relay-log' }),
+      expect.not.objectContaining({ relayed_by: expect.anything() }),
+    ])
+  })
+
+  it('refuses a background transcript from another projects directory until that machine\'s relay log is named', async () => {
+    const foreignDir = join(home, 'from-workvm', 'projects', '-home-u-work-acme')
+    mkdirSync(foreignDir, { recursive: true })
+    writeBackgroundSession(foreignDir)
+    mkdirSync(join(home, '.engram'), { recursive: true })
+    writeFileSync(join(home, '.engram', 'relayed.jsonl'), '')
+    projectsDir = join(home, 'from-workvm', 'projects')
+
+    const run = await backfill('--apply')
+
+    expect(run.code).toBe(1)
+    expect(JSON.parse(run.out).stopped).toContain('--relay-log')
+    expect(sentEvents()).toEqual([])
+  })
+
+  it('reads a background transcript from another projects directory against the relay log it is given', async () => {
+    const foreignDir = join(home, 'from-workvm', 'projects', '-home-u-work-acme')
+    mkdirSync(foreignDir, { recursive: true })
+    writeBackgroundSession(foreignDir)
+    const foreignLog = join(home, 'from-workvm', 'relayed.jsonl')
+    writeFileSync(foreignLog, `${JSON.stringify({ v: 1, at: at(0), text_sha256: relayTextHash('Run the nightly report') })}\n`)
+    projectsDir = join(home, 'from-workvm', 'projects')
+
+    const run = await backfill('--apply', '--relay-log', foreignLog)
+
+    expect(run.code).toBe(0)
+    expect(sentEvents().filter((e) => e.type === 'user_prompt').map((e) => e.payload)).toEqual([
+      expect.objectContaining({ text: 'Run the nightly report', relayed_by: 'relay-log' }),
+      expect.not.objectContaining({ relayed_by: expect.anything() }),
+    ])
+  })
+
+  it('reads an interactive transcript from another projects directory without a relay log', async () => {
+    const foreignDir = join(home, 'from-workvm', 'projects', '-home-u-work-acme')
+    mkdirSync(foreignDir, { recursive: true })
+    writeSession(foreignDir, SESSION)
+    projectsDir = join(home, 'from-workvm', 'projects')
+
+    const run = await backfill('--apply')
+
+    expect(run.code).toBe(0)
+    expect(JSON.parse(run.out)).toMatchObject({ accepted: 6, stopped: null })
+  })
+
+  it('sends the files before a refused background transcript and says where the run stopped', async () => {
+    const foreignDir = join(home, 'from-workvm', 'projects', '-home-u-work-acme')
+    mkdirSync(foreignDir, { recursive: true })
+    writeSession(foreignDir, uuid(9102), 3 * HOUR_MS)
+    writeBackgroundSession(foreignDir)
+    projectsDir = join(home, 'from-workvm', 'projects')
+
+    const run = await backfill('--apply')
+    const summary = JSON.parse(run.out)
+
+    expect(run.code).toBe(1)
+    expect(new Set(sentEvents().map((e) => e.session_id))).toEqual(new Set([uuid(9102)]))
+    expect(summary.files).toMatchObject({ found: 2, read: 1, not_reached: 1 })
+    expect(summary.stopped).toContain('--relay-log')
+  })
+
+  it('takes ~/.claude/projects named with a trailing slash or through a link for this machine\'s own', async () => {
+    writeBackgroundSession(sessionDir)
+    mkdirSync(join(home, '.engram'), { recursive: true })
+    writeFileSync(
+      join(home, '.engram', 'relayed.jsonl'),
+      `${JSON.stringify({ v: 1, at: at(0), text_sha256: relayTextHash('Run the nightly report') })}\n`,
+    )
+    symlinkSync(join(home, '.claude', 'projects'), join(home, 'projects-link'))
+    projectsDir = join(home, 'projects-link') + '/'
+
+    const run = await backfill('--apply')
+
+    expect(run.code).toBe(0)
+    expect(sentEvents().filter((e) => e.type === 'user_prompt').map((e) => e.payload)).toEqual([
+      expect.objectContaining({ relayed_by: 'relay-log' }),
+      expect.not.objectContaining({ relayed_by: expect.anything() }),
+    ])
+  })
+
+  it('refuses a relay log that is a directory', async () => {
+    writeSession(sessionDir, SESSION)
+
+    const run = await backfill('--apply', '--relay-log', home)
+
+    expect(run.code).toBe(2)
+    expect(run.err).toContain('--relay-log')
+    expect(sentEvents()).toEqual([])
+  })
+
+  it('refuses a relay log that does not exist', async () => {
+    writeSession(sessionDir, SESSION)
+
+    const run = await backfill('--apply', '--relay-log', join(home, 'no-such-relayed.jsonl'))
+
+    expect(run.code).toBe(2)
+    expect(run.err).toContain('--relay-log')
+    expect(sentEvents()).toEqual([])
   })
 
   it('resolves the project of a working directory that no longer exists', async () => {

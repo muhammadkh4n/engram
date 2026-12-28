@@ -104,6 +104,15 @@ describe('parseCaptureEventsRequest — event fields', () => {
     expect(expectRejected({ ...validEvent('user_prompt'), role: 'user' }).reason).toBe('unknown field(s): role')
   })
 
+  it.each(['user_prompt', 'user_answer'] as const)('accepts a known relayed_by on a %s and refuses another', (type) => {
+    const { event } = expectValid(withPayload(type, { relayed_by: 'relay-log' }))
+    expect(event.payload).toMatchObject({ relayed_by: 'relay-log' })
+    for (const value of ['someone', true, null]) {
+      expect(expectRejected(withPayload(type, { relayed_by: value })).reason).toMatch(/^payload\.relayed_by /)
+    }
+    expect(expectRejected(withPayload('assistant_turn', { relayed_by: 'relay-log' })).reason).toContain('relayed_by')
+  })
+
   it('rejects a missing event field', () => {
     const event: Record<string, unknown> = { ...validEvent('session_start') }
     delete event.plan_dirs

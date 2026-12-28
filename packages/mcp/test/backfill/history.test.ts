@@ -7,6 +7,7 @@ import { readHistoryEvents } from '../../src/backfill/history.js'
 import { createProjectResolver, loadResolverRegistry } from '../../src/backfill/project-resolver.js'
 import { parseCaptureEvent } from '../../src/capture-events/validate.js'
 import { eventUuidFromParts } from '../../src/capture/event-uuid.js'
+import { relayTextHash } from '../../src/capture/relay-log.js'
 import { readTranscriptEvents } from '../../src/capture/transcript-reader.js'
 import { type CaptureStub, type CaptureStubReply, type CaptureStubRequest, startCaptureStub } from '../capture/stub-server.js'
 import { assistantText, at, slashCommand, turnEnd, userEntry, uuid, writeTranscript } from '../capture/transcripts.js'
@@ -179,7 +180,7 @@ describe('engram-backfill history', () => {
       'ok',
     ])
     expect(events.map((e) => (payloadOf(e).origin as Record<string, unknown>).paste_missing)).toEqual([false, false, true, false])
-    expect(summary.entries).toEqual({ read: 6, covered: 1, slash: 1, bang: 1, invalid: 0, sent: 4 })
+    expect(summary.entries).toEqual({ read: 6, covered: 1, slash: 1, bang: 1, invalid: 0, recent: 0, sent: 4, relayed: 0 })
     expect(summary).toMatchObject({ accepted: 4, duplicates: 0, rejected: {}, stopped: null })
     expect(stub.received.every((r) => r.body.client.name === 'engram-backfill')).toBe(true)
   })
@@ -267,6 +268,7 @@ describe('engram-backfill history', () => {
       historyFile,
       projectsDir,
       resolver: createProjectResolver({ registry, overrides: new Map() }, { HOME: home }),
+      relayLog: { path: join(home, '.engram', 'relayed.jsonl'), mustExist: false },
     })
 
     const prompts = (events: ReadonlyArray<{ type: string; payload: unknown }>): unknown[] =>
@@ -274,6 +276,52 @@ describe('engram-backfill history', () => {
     expect(prompts(fromHistory.events)).toEqual(prompts(fromTranscript.events))
     expect(prompts(fromHistory.events)).toEqual(['/plan-run x'])
     expect(fromHistory.counts).toMatchObject({ read: 2, slash: 1, bang: 1, sent: 1 })
+  })
+
+  it('marks a prompt the relay log says a program sent as relayed, and leaves the typed ones', async () => {
+    writeHistory([line(0, 'Run the nightly report'), line(1, 'Run the nightly report', { timestamp: DAY_MS + 30 * 60_000 }), line(2, 'ok')])
+    mkdirSync(join(home, '.engram'), { recursive: true })
+    writeFileSync(
+      join(home, '.engram', 'relayed.jsonl'),
+      `${JSON.stringify({ v: 1, at: new Date(DAY_MS - 1000).toISOString(), text_sha256: relayTextHash('Run the nightly report'), session: TYPED })}\n`,
+    )
+
+    const run = await backfill('--apply')
+
+    expect(run.code).toBe(0)
+    expect(sentEvents().map((e) => payloadOf(e).relayed_by ?? null)).toEqual(['relay-log', null, null])
+    expect(JSON.parse(run.out).entries).toMatchObject({ sent: 3, relayed: 1 })
+  })
+
+  it('refuses a history file from another machine until that machine\'s relay log is named', async () => {
+    const foreign = join(home, 'from-workvm', 'history.jsonl')
+    mkdirSync(join(home, 'from-workvm'), { recursive: true })
+    writeHistory([line(0, 'Run the nightly report')])
+    writeFileSync(foreign, `${JSON.stringify(line(0, 'Run the nightly report'))}\n`)
+    historyFile = foreign
+
+    const refused = await backfill('--apply')
+    const foreignLog = join(home, 'from-workvm', 'relayed.jsonl')
+    writeFileSync(
+      foreignLog,
+      `${JSON.stringify({ v: 1, at: new Date(DAY_MS - 1000).toISOString(), text_sha256: relayTextHash('Run the nightly report') })}\n`,
+    )
+    const read = await backfill('--apply', '--relay-log', foreignLog)
+
+    expect(refused.code).toBe(2)
+    expect(refused.err).toContain('--relay-log')
+    expect(read.code).toBe(0)
+    expect(sentEvents().map((e) => payloadOf(e).relayed_by)).toEqual(['relay-log'])
+  })
+
+  it('leaves an entry from the last hour to live capture', async () => {
+    writeHistory([line(0, 'Rename the login form fields'), line(1, 'still running', { timestamp: Date.now() - 60_000 })])
+
+    const run = await backfill('--apply')
+
+    expect(run.code).toBe(0)
+    expect(sentEvents().map((e) => payloadOf(e).text)).toEqual(['Rename the login form fields'])
+    expect(JSON.parse(run.out).entries).toMatchObject({ recent: 1, sent: 1 })
   })
 
   it('fails when the projects directory is missing, since coverage cannot be decided', async () => {

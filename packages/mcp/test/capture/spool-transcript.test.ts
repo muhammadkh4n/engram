@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { CaptureEvent } from '../../src/capture/events.js'
 import { captureLogPath } from '../../src/capture/log.js'
+import { relayLogPath, relayTextHash } from '../../src/capture/relay-log.js'
 import { spoolRoot } from '../../src/capture/spool.js'
 import { spoolTranscript } from '../../src/capture/spool-transcript.js'
 import { cursorRoot, loadCursor } from '../../src/capture/transcript-cursor.js'
@@ -271,5 +272,32 @@ describe('spoolTranscript', () => {
     const written = [...filesUnder(spoolRoot(env)), ...filesUnder(cursorRoot(env)), captureLogPath(env)].filter(existsSync)
     expect(written.length).toBeGreaterThan(0)
     for (const file of written) expect(readFileSync(file, 'utf8'), file).not.toContain(SECRET)
+  })
+})
+
+describe('the relay log', () => {
+  const bg = { extra: { sessionKind: 'bg' } }
+  const entries = () => [humanPrompt(uuid(1), at(1), 'sent text', bg), turnEnd(uuid(2), at(2), bg), humanPrompt(uuid(3), at(3), 'typed text', bg)]
+
+  it('marks what a program on this machine sent, and keeps the mark through scrubbing and fitting', async () => {
+    mkdirSync(join(home, '.engram'))
+    writeFileSync(relayLogPath(env), `${JSON.stringify({ v: 1, at: at(0), text_sha256: relayTextHash('sent text') })}\n`)
+    const result = await spoolTranscript(writeTranscript(transcripts, SESSION, entries()), { env })
+    expect(result).toMatchObject({ events: 2, dead: 0 })
+    expect(batchEvents().map((e) => e.payload)).toEqual([
+      { text: 'sent text', transcript_line: 1, relayed_by: 'relay-log' },
+      { text: 'typed text', transcript_line: 3 },
+    ])
+  })
+
+  it('holds the transcript while the log cannot be read, and reads it whole once it can', async () => {
+    mkdirSync(relayLogPath(env), { recursive: true })
+    const path = writeTranscript(transcripts, SESSION, entries())
+    await expect(spoolTranscript(path, { env })).rejects.toThrow('EISDIR')
+    expect(batchFiles()).toEqual([])
+    expect(await loadCursor(cursorRoot(env), SESSION)).toBeNull()
+
+    rmSync(relayLogPath(env), { recursive: true })
+    expect((await spoolTranscript(path, { env })).events).toBe(2)
   })
 })

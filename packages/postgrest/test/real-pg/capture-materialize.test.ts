@@ -218,6 +218,84 @@ describe.skipIf(!realPgImage || !postgrestImage)('engram_capture_materialize thr
   }
 
   it(
+    'stores relayed text as the assistant\'s, out of every place that reads MK\'s words',
+    async () => {
+      const answer = {
+        questions: [{ question: 'Which port?', header: 'Port', options: [{ label: '8080', description: 'default' }], multiSelect: false }],
+        answers: { 'Which port?': '8080' },
+        transcript_line: 3,
+      }
+      const project = { ...REGISTERED }
+      const legacy = (n: number) => ({
+        class: 'legacy',
+        kind: 'legacy_episode',
+        speaker: 'mk',
+        trust: 3,
+        content: `Shown item ${n}.`,
+        search_text: `Shown item ${n}.`,
+        occurred_at: at(-60),
+        source: { type: 'legacy', event_key: `legacy:relay-shown-${n}` },
+      })
+      const [shownBeforeSent, shownBeforeTyped] = (await insertItems([legacy(1), legacy(2)])) as [string, string]
+      const briefing = (itemId: string, minutes: number) =>
+        event('sess-relay', 'briefing_shown', { item_ids: [itemId], channel: 'prompt', prompt_event_uuid: null }, {
+          occurredAt: at(minutes),
+          project,
+        })
+      const [, sent, turn, , typed, answered] = await ingest([
+        briefing(shownBeforeSent, -0.5),
+        prompt('sess-relay', 'Check the timer.', 0, { project, payload: { text: 'Check the timer.', transcript_line: 1, relayed_by: 'relay-log' } }),
+        event('sess-relay', 'assistant_turn', { text: 'The timer fires hourly.', transcript_line: 2, tools: [] }, { occurredAt: at(0.5), project }),
+        briefing(shownBeforeTyped, 0.75),
+        prompt('sess-relay', 'And the log.', 1, { project }),
+        event('sess-relay', 'user_answer', { ...answer, relayed_by: 'remote-control' }, { occurredAt: at(2), project }),
+        event('sess-relay', 'session_end', {}, { occurredAt: at(3), project }),
+      ])
+      await expect(store.materialize(200)).resolves.toEqual(counts(7, 0, 0, 0, 0))
+
+      const relayed = { class: 'utterance', speaker: 'assistant', trust: 3, project_id: 'sample-repo' }
+      expect(await itemOf(sent!)).toMatchObject({
+        ...relayed, kind: 'relayed_prompt', content: 'Check the timer.', source: { type: 'transcript', line: 1, relayed_by: 'relay-log' },
+      })
+      expect(await itemOf(answered!)).toMatchObject({
+        ...relayed, kind: 'relayed_answer', content: '8080', source: { type: 'transcript', line: 3, relayed_by: 'remote-control' },
+      })
+      const mine = await itemOf(typed!)
+      expect(mine).toMatchObject({ kind: 'user_prompt', speaker: 'mk', trust: 0 })
+      expect(mine.source).not.toHaveProperty('relayed_by')
+      const reply = await itemOf(turn!)
+
+      // Extraction reads MK's words only: the typed prompt is its one anchor, and the turn that
+      // answered the relayed prompt is what MK read before typing.
+      const anchors = await pg.psql(
+        `SELECT string_agg(anchor_item_id::text, ',') FROM public.engram_extraction_pending('test-version', 50, 1, now());`,
+      )
+      expect(anchors).toBe(mine.id)
+      const groups = await pg.psql(
+        `SELECT coalesce(json_agg(json_build_object('turn', g.turn_id, 'anchor', g.anchor_id) ORDER BY g.turn_id), '[]'::json)
+           FROM public.engram_extraction_turn_groups('test-version', 'sess-relay', false) g;`,
+      )
+      expect(JSON.parse(groups)).toEqual([{ turn: reply.id, anchor: mine.id }])
+      const firstAt = await pg.psql(
+        `SELECT to_char(first_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+           FROM public.engram_extraction_sessions('sess-relay', NULL, 1, now());`,
+      )
+      expect(firstAt).toBe(at(1))
+      const indexed = JSON.parse(await pg.psql(`SELECT public.engram_session_index_source('sess-relay')::text;`)) as {
+        utterances: { id: string }[]
+      }
+      expect(indexed.utterances.map((u) => u.id)).toEqual([mine.id])
+
+      // A briefing shown for the relayed prompt belongs to that exchange, not to MK's prompt after it.
+      const window = JSON.parse(
+        await pg.psql(`SELECT public.engram_extraction_window('${mine.id}', 10, 10, 'test-version', false)::text;`),
+      ) as { shown: { id: string }[] }
+      expect(window.shown.map((i) => i.id)).toEqual([shownBeforeTyped])
+    },
+    TEST_TIMEOUT_MS,
+  )
+
+  it(
     'gives each event type exactly its item row, and none for markers and briefings',
     async () => {
       const answer = {

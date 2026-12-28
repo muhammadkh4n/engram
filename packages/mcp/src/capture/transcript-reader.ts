@@ -13,19 +13,25 @@
  * A turn force-closed at EOF (session end, an idle sweep) moves the cursor past
  * calls that have no result yet, such as a dialog still waiting for the user.
  * The cursor carries those calls, and a later result is resolved against them.
+ *
+ * A prompt or an answer another program sent is an event like one the user
+ * gave, marked `relayed_by`, so it is never stored as the user's words.
  */
 
 import { promises as fs } from 'node:fs'
 import { basename } from 'node:path'
 import { ASSISTANT_TOOLS_MAX } from '../capture-events/contract.js'
-import type { AnswerQuestion, AssistantTool, UserAnswerPayload, UserPromptPayload } from '../capture-events/contract.js'
+import type { AnswerQuestion, AssistantTool, RelayedBy, UserAnswerPayload, UserPromptPayload } from '../capture-events/contract.js'
 import type { EventProject, TranscriptEvent } from './events.js'
 import { planDirsAfter } from './plan-dirs.js'
+import type { RelayLog } from './relay-log.js'
 import { emptyCursor, type PendingCall, type RefKind, type TranscriptCursor } from './transcript-cursor.js'
 
 export interface ReadTranscriptOptions {
   /** The project block for an entry's cwd and git branch. */
   resolveProject: (cwd: string | null, gitBranch: string | null) => EventProject | Promise<EventProject>
+  /** What programs on this machine sent into its sessions; read once, at the first background prompt or answer. */
+  relayLog: () => Promise<RelayLog>
   /** Close a turn still open at EOF (session end, an idle file). */
   forceClose?: boolean
 }
@@ -71,9 +77,29 @@ function isObject(value: unknown): value is Json {
 
 const isBlank = (s: string): boolean => s.trim().length === 0
 
-/** Subagent sidechains and SDK-driven sessions are not the user's conversation. */
+const isBackground = (entry: Json): boolean => entry.sessionKind === 'bg'
+
+/**
+ * Subagent sidechains and scripted runs (`claude -p`, the SDK) are not the user's conversation.
+ * A background session is, though one opened to Remote Control carries an sdk entrypoint too.
+ */
 function isOutOfScope(entry: Json): boolean {
-  return entry.isSidechain === true || (typeof entry.entrypoint === 'string' && entry.entrypoint.startsWith('sdk'))
+  if (entry.isSidechain === true) return true
+  return typeof entry.entrypoint === 'string' && entry.entrypoint.startsWith('sdk') && !isBackground(entry)
+}
+
+/** Remote Control hands a prompt over as `sdk`, also one typed on the phone. */
+function takesSdkPrompts(entry: Json): boolean {
+  return entry.entrypoint === 'remote-control' || isBackground(entry)
+}
+
+/** What Claude Code sets on text that reached the session some other way than the user typing it. */
+const RELAY_FLAGS = ['textNotTyped', 'hostSaysNotTyped', 'fromConnector', 'mayNotBeTyped']
+
+/** The entry's own flags; a queued prompt carries them inside its attachment. */
+function isFlaggedRelay(entry: Json): boolean {
+  const attachment = isObject(entry.attachment) ? entry.attachment : {}
+  return RELAY_FLAGS.some((flag) => entry[flag] === true || attachment[flag] === true)
 }
 
 function messageContent(entry: Json): unknown {
@@ -132,7 +158,7 @@ function queuedPromptText(entry: Json): string | null {
 }
 
 /**
- * The text the user typed, when the entry is a prompt: a tagged slash command as
+ * The text given as the user's, when the entry is a prompt: a tagged slash command as
  * `/name args`, a plain slash command verbatim, a human prompt (string, or
  * text blocks joined with `\n`, never trimmed), or a prompt queued while a
  * turn ran. Null for every other entry. The prompt length cap is not applied.
@@ -156,8 +182,8 @@ export function humanPromptText(entry: unknown): string | null {
   }
   if (hasToolResult(content)) return null
   if (noOrigin && typeof content === 'string' && PLAIN_COMMAND_RE.test(content)) return content
-  if (originKind === 'human' && entry.promptSource !== 'sdk' && !isBlank(text)) return text
-  return null
+  if (originKind !== 'human' || isBlank(text)) return null
+  return entry.promptSource !== 'sdk' || takesSdkPrompts(entry) ? text : null
 }
 
 /**
@@ -278,7 +304,9 @@ function answerPayload(questions: AnswerQuestion[], result: Json, line: number):
   }
 }
 
-type ResultEvent = { type: 'user_answer'; payload: UserAnswerPayload } | { type: 'user_prompt'; payload: UserPromptPayload }
+type SaidEvent = { type: 'user_answer'; payload: UserAnswerPayload } | { type: 'user_prompt'; payload: UserPromptPayload }
+/** A said event read from a tool result, and the call it answers. */
+type ResultEvent = SaidEvent & { callId: string | null }
 
 /**
  * The event a tool result carries: a dialog the user answered, or the text they typed
@@ -291,7 +319,8 @@ function toolResultEvent(entry: Json, callOf: (id: string) => ToolCall | undefin
   if (entry.type !== 'user' || !Array.isArray(content)) return null
   for (const block of content) {
     if (!isObject(block) || block.type !== 'tool_result') continue
-    const call = typeof block.tool_use_id === 'string' ? callOf(block.tool_use_id) : undefined
+    const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : null
+    const call = callId === null ? undefined : callOf(callId)
     const result = entry.toolUseResult
     const maybeDialog = call === undefined || call.name === ASK_TOOL
     if (maybeDialog && isObject(result) && Array.isArray(result.questions) && isObject(result.answers)) {
@@ -299,12 +328,12 @@ function toolResultEvent(entry: Json, callOf: (id: string) => ToolCall | undefin
       if (result.afkTimeoutMs !== undefined) return null
       const questions = call ? call.questions : askQuestions(result)
       const payload = answerPayload(questions, result, line)
-      if (payload) return { type: 'user_answer', payload }
+      if (payload) return { type: 'user_answer', payload, callId }
       // An answer must name a question; with none to name, the text the user
       // typed into the dialog is kept as a prompt, as for a rejected dialog.
       const response = result.response
       if (questions.length === 0 && typeof response === 'string' && !isBlank(response)) {
-        return { type: 'user_prompt', payload: promptPayload(response, line) }
+        return { type: 'user_prompt', payload: promptPayload(response, line), callId }
       }
       return null
     }
@@ -313,9 +342,9 @@ function toolResultEvent(entry: Json, callOf: (id: string) => ToolCall | undefin
     if (typeof feedback !== 'string' || isBlank(feedback)) continue
     const questions = call?.questions ?? []
     if (questions.length > 0) {
-      return { type: 'user_answer', payload: { questions, answers: {}, response: feedback, transcript_line: line } }
+      return { type: 'user_answer', payload: { questions, answers: {}, response: feedback, transcript_line: line }, callId }
     }
-    return { type: 'user_prompt', payload: promptPayload(feedback, line) }
+    return { type: 'user_prompt', payload: promptPayload(feedback, line), callId }
   }
   return null
 }
@@ -401,8 +430,11 @@ interface RawLine {
   text: string
 }
 
-/** Every line from `offset` that ends in `\n`, read in 1 MiB chunks; a partial last line is left unread. */
-async function* readLines(path: string, offset: number): AsyncGenerator<RawLine> {
+/**
+ * Every line from `offset` that ends in `\n` before byte `end` (the file's end when omitted), read in
+ * 1 MiB chunks; a partial last line is left unread.
+ */
+async function* readLines(path: string, offset: number, end = Number.POSITIVE_INFINITY): AsyncGenerator<RawLine> {
   const handle = await fs.open(path, 'r')
   try {
     const buf = Buffer.alloc(READ_CHUNK_BYTES)
@@ -410,19 +442,21 @@ async function* readLines(path: string, offset: number): AsyncGenerator<RawLine>
     let lineStart = offset
     let pending: Buffer[] = []
     for (;;) {
-      const { bytesRead } = await handle.read(buf, 0, buf.length, position)
+      const room = Math.min(buf.length, end - position)
+      if (room <= 0) return
+      const { bytesRead } = await handle.read(buf, 0, room, position)
       if (bytesRead === 0) return
       const chunk = buf.subarray(0, bytesRead)
       let from = 0
       for (let nl = chunk.indexOf(NEWLINE, from); nl !== -1; nl = chunk.indexOf(NEWLINE, from)) {
         const piece = chunk.subarray(from, nl)
         const bytes = pending.length > 0 ? Buffer.concat([...pending, piece]) : piece
-        const end = position + nl + 1
+        const lineEnd = position + nl + 1
         const text = bytes.toString('utf8')
         pending = []
         from = nl + 1
-        yield { start: lineStart, end, text }
-        lineStart = end
+        yield { start: lineStart, end: lineEnd, text }
+        lineStart = lineEnd
       }
       if (from < bytesRead) pending.push(Buffer.from(chunk.subarray(from)))
       position += bytesRead
@@ -449,7 +483,13 @@ async function uuidAt(path: string, start: number): Promise<string | null> {
   return null
 }
 
-/** The cursor to read from: the saved one, or a fresh one when the file it describes is gone or was rewritten. */
+/**
+ * The cursor to read from: the saved one, or a fresh one when the file it describes is gone, was
+ * rewritten or is another file. That includes a cursor saved against a Remote Control session's
+ * copy: the top-level file is read from its start, which also takes the lines an earlier read of
+ * the copy passed over without an event. A line already sent comes back with its uuid, which the
+ * server stores once per session.
+ */
 async function usableCursor(path: string, cursor: TranscriptCursor | null): Promise<TranscriptCursor> {
   if (!cursor || cursor.v !== 1 || cursor.transcript_path !== path) return emptyCursor(path)
   if ((await fs.stat(path)).size < cursor.offset) return emptyCursor(path)
@@ -515,11 +555,12 @@ class TranscriptRead {
   private readonly carried: Map<string, ToolCall>
   /** `carried` as of `mark`, which the cursor saves. */
   private markCarried: PendingCall[]
+  private relays: Promise<RelayLog> | null = null
 
   constructor(
     private readonly sessionId: string,
     private readonly cursor: TranscriptCursor,
-    private readonly resolveProject: ReadTranscriptOptions['resolveProject'],
+    private readonly opts: ReadTranscriptOptions,
   ) {
     this.alreadyEmitted = new Set(cursor.open_turn_emitted)
     this.mark = {
@@ -580,7 +621,7 @@ class TranscriptRead {
       this.turn = newTurn()
     }
     if (prompt !== null) {
-      await this.emit(entry, lineNo, planDirs, { type: 'user_prompt', payload: promptPayload(prompt, lineNo) })
+      await this.emit(entry, lineNo, planDirs, { type: 'user_prompt', payload: promptPayload(prompt, lineNo), callId: null })
     } else {
       const callOf = (id: string): ToolCall | undefined => this.carried.get(id) ?? this.turn?.calls.get(id)
       const result = toolResultEvent(entry, callOf, lineNo)
@@ -594,7 +635,24 @@ class TranscriptRead {
     if (typeof entry.uuid !== 'string' || typeof entry.timestamp !== 'string') return
     this.tracked.push({ uuid: entry.uuid, line: lineNo })
     if (this.alreadyEmitted.has(entry.uuid)) return
-    this.events.push((await this.envelope(entry, planDirs, event)) as TranscriptEvent)
+    const relayedBy = await this.relayedBy(entry, entry.timestamp, event)
+    const payload = relayedBy === null ? event.payload : { ...event.payload, relayed_by: relayedBy }
+    this.events.push((await this.envelope(entry, planDirs, { type: event.type, payload })) as TranscriptEvent)
+  }
+
+  /**
+   * How text that is not the user's own reached the session; null for what they typed. Only a
+   * background session is checked against the relay log: programs drive no other kind. There an
+   * sdk prompt without a flag has no known author, so it is not taken for the user's.
+   */
+  private async relayedBy(entry: Json, timestamp: string, event: ResultEvent): Promise<RelayedBy | null> {
+    if (isFlaggedRelay(entry)) return 'remote-control'
+    if (!isBackground(entry)) return null
+    this.relays ??= this.opts.relayLog()
+    const log = await this.relays
+    if (event.callId !== null && log.hasForm(event.callId)) return 'relay-log'
+    if (event.type === 'user_prompt' && log.hasPrompt(event.payload.text, timestamp, this.sessionId)) return 'relay-log'
+    return entry.promptSource === 'sdk' ? 'sdk' : null
   }
 
   private async envelope(entry: Json, planDirs: string[], event: { type: string; payload: unknown }) {
@@ -606,7 +664,7 @@ class TranscriptRead {
       type: event.type,
       occurred_at: entry.timestamp as string,
       cwd,
-      project: await this.resolveProject(cwd, branch),
+      project: await this.opts.resolveProject(cwd, branch),
       plan_dirs: [...planDirs],
       payload: event.payload,
     }
@@ -660,7 +718,11 @@ export async function readTranscriptEvents(
   opts: ReadTranscriptOptions,
 ): Promise<ReadTranscriptResult> {
   const start = await usableCursor(path, cursor)
-  const read = new TranscriptRead(basename(path).replace(/\.jsonl$/, ''), start, opts.resolveProject)
-  for await (const raw of readLines(path, start.offset)) await read.line(raw)
+  // The read ends where the file ended before it began, and the relay log is loaded only after:
+  // a program records a prompt before sending it, so every prompt this read takes was recorded
+  // before the log was read. A line written meanwhile is left for the next read.
+  const end = (await fs.stat(path)).size
+  const read = new TranscriptRead(basename(path).replace(/\.jsonl$/, ''), start, opts)
+  for await (const raw of readLines(path, start.offset, end)) await read.line(raw)
   return read.finish(opts.forceClose === true)
 }

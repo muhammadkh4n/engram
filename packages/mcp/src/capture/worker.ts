@@ -39,6 +39,8 @@ export const WORKER_WATCHDOG_MS = 120_000
 /** No drain request starts after this; one request may take 30 s, which still ends inside the watchdog. */
 export const WORKER_DRAIN_BUDGET_MS = 90_000
 export const SWEEP_MAX_FILES = 20
+/** No sweep read starts after this, so the drain after it keeps most of its budget. */
+export const SWEEP_BUDGET_MS = 30_000
 export const SWEEP_IDLE_MS = 30 * 60_000
 const SINCE_FILE = '.since'
 
@@ -62,6 +64,21 @@ interface Counts {
   files: number
   redactions: number
 }
+
+/**
+ * A sweep's counts, and the transcripts it could not read, each as the first characters of its
+ * session id and the error's code or name: one such file must not keep the sweep from the rest.
+ */
+export interface SweepCounts extends Counts {
+  failed: string[]
+  /** Transcripts that failed past the first SWEEP_MAX_FILES, counted but not named. */
+  failedMore: number
+  /** Transcripts the deadline left for a later sweep. */
+  notReached: number
+}
+
+/** Enough of a session id to tell which transcript failed, short of the whole id. */
+const SWEEP_FAILED_ID_CHARS = 8
 
 function addCounts(total: Counts, more: Counts): void {
   total.events += more.events
@@ -95,13 +112,30 @@ function isPlainFileName(sessionId: string): boolean {
   return sessionId.length > 0 && sessionId !== '.' && sessionId !== '..' && basename(sessionId) === sessionId && !sessionId.includes('\\')
 }
 
+/** The folder of a Remote Control session's second transcript copy. */
+const REMOTE_CONTROL_DIR = 'remote-control'
+
+/**
+ * The transcript Claude Code keeps for the user. A Remote Control session has a second copy at
+ * `<project>/<id>/remote-control/<id>.jsonl`, and its hooks name that one. Its entries look like a
+ * scripted run's, and both copies share the session's one cursor, so only the top-level file,
+ * which holds every entry of the copy, is ever read.
+ */
+function mainTranscriptPath(path: string): string {
+  const folder = dirname(resolve(path))
+  return basename(folder) === REMOTE_CONTROL_DIR ? join(dirname(dirname(folder)), basename(path)) : resolve(path)
+}
+
 /**
  * The session's transcript: the hook's `transcript_path` when that file
  * exists, else `~/.claude/projects/<any>/<session_id>.jsonl`, else null. Never
  * another session's file, and never the newest file on the machine.
  */
 export async function resolveTranscriptPath(input: ForwardedInput, env: Env): Promise<string | null> {
-  if (input.transcript_path && (await isFile(input.transcript_path))) return resolve(input.transcript_path)
+  if (input.transcript_path) {
+    const path = mainTranscriptPath(input.transcript_path)
+    if (await isFile(path)) return path
+  }
   const sessionId = input.session_id
   if (!sessionId || !isPlainFileName(sessionId)) return null
   const projects = join(env.HOME || homedir(), '.claude', 'projects')
@@ -189,13 +223,20 @@ interface SweepCandidate {
 /**
  * Catches up the sessions in the transcript's directory that ended without
  * a SessionEnd: the top-level `*.jsonl` files modified at or after `.since`
- * whose size passes their cursor, newest first, at most SWEEP_MAX_FILES. A
+ * whose size passes their cursor, newest first, until SWEEP_MAX_FILES were
+ * read or `deadlineMs` passed; a file that fails is named in `failed`, the
+ * first SWEEP_MAX_FILES of them, and does not count toward that limit. A
  * file idle for SWEEP_IDLE_MS or more has its open turn closed. Null when
  * `dir` does not exist: a project's first session can start before Claude
  * Code creates its transcript folder, and then no session there can need
  * catching up. Any other read error throws.
  */
-export async function sweepTranscripts(dir: string, env: Env, now = Date.now()): Promise<Counts | null> {
+export async function sweepTranscripts(
+  dir: string,
+  env: Env,
+  now = Date.now(),
+  deadlineMs = Date.now() + SWEEP_BUDGET_MS,
+): Promise<SweepCounts | null> {
   // .since is taken first so the first run fixes the bound even when it finds no folder.
   const since = await sweepSince(env)
   let entries
@@ -218,15 +259,45 @@ export async function sweepTranscripts(dir: string, env: Env, now = Date.now()):
     }
     if (stat.mtimeMs < since) continue
     const cursor = await loadCursor(cursors, entry.name.slice(0, -'.jsonl'.length))
-    if (stat.size <= (cursor?.offset ?? 0)) continue
+    // An offset into another file, such as the session's Remote Control copy, says nothing about this one.
+    if (cursor?.transcript_path === path && stat.size <= cursor.offset) continue
     candidates.push({ path, mtimeMs: stat.mtimeMs })
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
-  const total: Counts = { events: 0, files: 0, redactions: 0 }
-  for (const c of candidates.slice(0, SWEEP_MAX_FILES)) {
-    addCounts(total, await spoolTranscript(c.path, { env, forceClose: now - c.mtimeMs >= SWEEP_IDLE_MS }))
+  const total: SweepCounts = { events: 0, files: 0, redactions: 0, failed: [], failedMore: 0, notReached: 0 }
+  // A file that fails keeps its cursor and so stays newest; were it to use up a slot, or end the
+  // sweep, such files would hold back every older session for as long as they keep failing. A
+  // background file that fails on the relay log does so at its first prompt, so trying it is cheap;
+  // a failure that costs a whole read, such as a full disk, is bounded by the deadline instead.
+  let read = 0
+  for (const [index, c] of candidates.entries()) {
+    if (read >= SWEEP_MAX_FILES) break
+    if (Date.now() >= deadlineMs) {
+      total.notReached = candidates.length - index
+      break
+    }
+    try {
+      addCounts(total, await spoolTranscript(c.path, { env, forceClose: now - c.mtimeMs >= SWEEP_IDLE_MS }))
+      read++
+    } catch (err) {
+      if (total.failed.length < SWEEP_MAX_FILES) {
+        total.failed.push(`${basename(c.path).slice(0, SWEEP_FAILED_ID_CHARS)}:${errorLabel(err)}`)
+      } else total.failedMore++
+    }
   }
   return total
+}
+
+/**
+ * The worker log's entries for a sweep: each file that failed, a count of those past the ones
+ * named, and a count of those the deadline left unread.
+ */
+export function sweepFailures(counts: SweepCounts): string[] {
+  return [
+    ...counts.failed.map((failed) => `sweep:${failed}`),
+    ...(counts.failedMore > 0 ? [`sweep:+${counts.failedMore}`] : []),
+    ...(counts.notReached > 0 ? [`sweep:deadline:${counts.notReached}`] : []),
+  ]
 }
 
 /**
@@ -235,7 +306,7 @@ export async function sweepTranscripts(dir: string, env: Env, now = Date.now()):
  * first message), else that of the file found by session id, else null.
  */
 function sweepDirectory(input: ForwardedInput, transcript: string | null): string | null {
-  if (input.transcript_path) return dirname(resolve(input.transcript_path))
+  if (input.transcript_path) return dirname(mainTranscriptPath(input.transcript_path))
   return transcript === null ? null : dirname(transcript)
 }
 
@@ -277,8 +348,9 @@ export async function runWorker(kind: WorkerKind, input: ForwardedInput, env: En
       if (dir === null) noSweepDirectory = true
       else
         await step('sweep', async () => {
-          const counts = await sweepTranscripts(dir, env)
+          const counts = await sweepTranscripts(dir, env, Date.now(), started + SWEEP_BUDGET_MS)
           if (counts === null) noSweepDirectory = true
+          if (counts !== null) failures.push(...sweepFailures(counts))
           return counts ?? undefined
         })
     }

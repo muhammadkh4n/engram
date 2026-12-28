@@ -12,6 +12,7 @@ import { scrubEvent } from '../capture-events/scrub.js'
 import type { CaptureEvent, EventProject } from './events.js'
 import { type CaptureRegistry, loadCaptureRegistry, resolveEventProject } from './event-project.js'
 import { appendCaptureLog } from './log.js'
+import { loadRelayLog, relayLogPath } from './relay-log.js'
 import { readyForRoute } from './route-fit.js'
 import { spoolRoot, writeDeadLetters, writeSpoolBatch } from './spool.js'
 import { cursorRoot, type FileLease, loadCursor, type ReadRequest, saveCursor, withReaderLock } from './transcript-cursor.js'
@@ -76,7 +77,11 @@ export async function spoolTranscript(path: string, opts: SpoolTranscriptOptions
 
   const once = async (lease: FileLease, request: ReadRequest): Promise<void> => {
     const cursor = await loadCursor(cursors, sessionId)
-    const read = await readTranscriptEvents(path, cursor, { resolveProject, forceClose: request.forceClose })
+    const read = await readTranscriptEvents(path, cursor, {
+      resolveProject,
+      relayLog: () => loadRelayLog(relayLogPath(opts.env)),
+      forceClose: request.forceClose,
+    })
     const now = new Date()
     const ready: CaptureEvent[] = []
     const refused: Array<{ reason: string; event: CaptureEvent }> = []

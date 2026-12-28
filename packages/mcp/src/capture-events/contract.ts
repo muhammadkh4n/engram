@@ -152,12 +152,21 @@ export interface LegacyPromptOrigin {
 
 export type PromptOrigin = HistoryPromptOrigin | LegacyPromptOrigin
 
+/**
+ * How a prompt or an answer reached the session when the user did not type it:
+ * flagged so by Claude Code, listed in the machine's relay log, or handed over
+ * by an SDK channel that does not say who wrote it. Stored as the assistant's.
+ */
+export const RELAYED_BY = ['remote-control', 'relay-log', 'sdk'] as const
+export type RelayedBy = (typeof RELAYED_BY)[number]
+
 export interface UserPromptPayload {
   text: string
   truncated?: true
   /** Null only for a backfilled prompt, which carries an `origin`. */
   transcript_line: number | null
   origin?: PromptOrigin
+  relayed_by?: RelayedBy
 }
 
 export interface AnswerOption {
@@ -182,6 +191,7 @@ export interface UserAnswerPayload {
   /** The producer cut at least one answer, note or the response to USER_PROMPT_TEXT_MAX_CHARS. */
   truncated?: true
   transcript_line: number
+  relayed_by?: RelayedBy
 }
 
 export interface AssistantTool {
