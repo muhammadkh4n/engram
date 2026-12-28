@@ -20,7 +20,7 @@ import type { ProjectRegistry } from '../capture-events/project-registry.js'
 import { resolveEventProject } from '../capture/event-project.js'
 import { eventUuidFromParts } from '../capture/event-uuid.js'
 import type { CaptureEvent, EventProject } from '../capture/events.js'
-import { loadRelayLog, relayLogPath } from '../capture/relay-log.js'
+import { loadRelayLog, RelayLogError, type RelayLogSource } from '../capture/relay-log.js'
 import { loadCursor, saveCursor } from '../capture/transcript-cursor.js'
 import { readTranscriptEvents } from '../capture/transcript-reader.js'
 import type { ProjectResolver } from './project-resolver.js'
@@ -35,6 +35,12 @@ export const LIVE_CAPTURE_WINDOW_MS = 60 * 60_000
 export interface TranscriptsOptions {
   env: Env
   projectsDir: string
+  /**
+   * The relay log of the machine that wrote the transcripts, or null when none was named for a
+   * directory from elsewhere: a background transcript then stops the run, since its prompts cannot
+   * be told apart from what a program sent.
+   */
+  relayLog: RelayLogSource | null
   registry: ProjectRegistry
   resolver: ProjectResolver
   paths: BackfillPaths
@@ -177,7 +183,14 @@ async function fileEvents(
   if (cursor !== null && cursor.offset >= file.size) return null
   const read = await readTranscriptEvents(file.path, cursor, {
     resolveProject: projectFor,
-    relayLog: () => loadRelayLog(relayLogPath(opts.env)),
+    relayLog: () =>
+      opts.relayLog === null
+        ? Promise.reject(
+            new RelayLogError(
+              `${file.path} is a background session from ${opts.projectsDir}, so its prompts need the relay log of the machine that wrote it: pass --relay-log`,
+            ),
+          )
+        : loadRelayLog(opts.relayLog.path, { mustExist: opts.relayLog.mustExist }),
     forceClose: true,
   })
   const ends = await firstAndLastEntries(file.path)
@@ -227,7 +240,14 @@ async function processFile(
   log: (line: string) => void,
 ): Promise<FileStep | { stopped: string }> {
   if (now.getTime() - file.mtimeMs < LIVE_CAPTURE_WINDOW_MS) return 'recent'
-  const read = await fileEvents(file, opts, projectFor)
+  let read
+  try {
+    read = await fileEvents(file, opts, projectFor)
+  } catch (err) {
+    // The files before this one were read in full and stay sent; the summary says where it stopped.
+    if (err instanceof RelayLogError) return { stopped: err.message }
+    throw err
+  }
   if (read === null) return 'unchanged'
   const prepared = await prepareEvents(read.events, { now, log })
   if (opts.send === undefined) {

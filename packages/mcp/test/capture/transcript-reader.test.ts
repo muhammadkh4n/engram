@@ -1008,6 +1008,44 @@ describe('text the user did not type', () => {
     expect(relayedBy(events)).toEqual(['sdk'])
   })
 
+  it('leaves for the next read a line written after the read began, which the relay log it loaded may not cover', async () => {
+    const path = writeTranscript(dir, SESSION, [humanPrompt(uuid(1), at(1), 'typed', { extra: bg }), turnEnd(uuid(2), at(2), { extra: bg })])
+    const sent = humanPrompt(uuid(3), at(3), 'sent later', { extra: bg })
+    // A program records a prompt and sends it while this read runs: the line lands after the read
+    // began, and the log this read loaded is from before the record.
+    const racing = logOf({})
+    const first = await readTranscriptEvents(path, null, {
+      resolveProject: stubProject,
+      relayLog: async () => {
+        appendEntries(path, SESSION, [sent])
+        return racing
+      },
+    })
+    expect(first.events.map((e) => e.event_uuid)).toEqual([uuid(1)])
+    const second = await read(path, first.cursor, false, logOf({ hasPrompt: (text) => text === 'sent later' }))
+    expect(second.events.map((e) => [e.event_uuid, (e.payload as { relayed_by?: string }).relayed_by])).toEqual([[uuid(3), 'relay-log']])
+  })
+
+  it('stops at the size it began with when the file spans more than one read chunk', async () => {
+    const long = 'x'.repeat(1536 * 1024)
+    const path = writeTranscript(dir, SESSION, [
+      humanPrompt(uuid(1), at(1), 'typed', { extra: bg }),
+      assistantText(uuid(2), at(2), long, { extra: bg }),
+      turnEnd(uuid(3), at(3), { extra: bg }),
+    ])
+    const sent = humanPrompt(uuid(4), at(4), 'sent later', { extra: bg })
+    const first = await readTranscriptEvents(path, null, {
+      resolveProject: stubProject,
+      relayLog: async () => {
+        appendEntries(path, SESSION, [sent])
+        return logOf({})
+      },
+    })
+    expect(first.events.map((e) => e.event_uuid)).not.toContain(uuid(4))
+    const second = await read(path, first.cursor, false, logOf({ hasPrompt: (text) => text === 'sent later' }))
+    expect(second.events.map((e) => [e.event_uuid, (e.payload as { relayed_by?: string }).relayed_by])).toEqual([[uuid(4), 'relay-log']])
+  })
+
   it('reads the relay log only for background sessions, and stops when it cannot be read', async () => {
     const failing = { resolveProject: stubProject, relayLog: () => Promise.reject(new Error('unreadable')) }
     const terminal = writeTranscript(dir, SESSION, [humanPrompt(uuid(1), at(1), 'typed')])

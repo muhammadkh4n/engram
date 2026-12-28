@@ -430,8 +430,11 @@ interface RawLine {
   text: string
 }
 
-/** Every line from `offset` that ends in `\n`, read in 1 MiB chunks; a partial last line is left unread. */
-async function* readLines(path: string, offset: number): AsyncGenerator<RawLine> {
+/**
+ * Every line from `offset` that ends in `\n` before byte `end` (the file's end when omitted), read in
+ * 1 MiB chunks; a partial last line is left unread.
+ */
+async function* readLines(path: string, offset: number, end = Number.POSITIVE_INFINITY): AsyncGenerator<RawLine> {
   const handle = await fs.open(path, 'r')
   try {
     const buf = Buffer.alloc(READ_CHUNK_BYTES)
@@ -439,19 +442,21 @@ async function* readLines(path: string, offset: number): AsyncGenerator<RawLine>
     let lineStart = offset
     let pending: Buffer[] = []
     for (;;) {
-      const { bytesRead } = await handle.read(buf, 0, buf.length, position)
+      const room = Math.min(buf.length, end - position)
+      if (room <= 0) return
+      const { bytesRead } = await handle.read(buf, 0, room, position)
       if (bytesRead === 0) return
       const chunk = buf.subarray(0, bytesRead)
       let from = 0
       for (let nl = chunk.indexOf(NEWLINE, from); nl !== -1; nl = chunk.indexOf(NEWLINE, from)) {
         const piece = chunk.subarray(from, nl)
         const bytes = pending.length > 0 ? Buffer.concat([...pending, piece]) : piece
-        const end = position + nl + 1
+        const lineEnd = position + nl + 1
         const text = bytes.toString('utf8')
         pending = []
         from = nl + 1
-        yield { start: lineStart, end, text }
-        lineStart = end
+        yield { start: lineStart, end: lineEnd, text }
+        lineStart = lineEnd
       }
       if (from < bytesRead) pending.push(Buffer.from(chunk.subarray(from)))
       position += bytesRead
@@ -713,7 +718,11 @@ export async function readTranscriptEvents(
   opts: ReadTranscriptOptions,
 ): Promise<ReadTranscriptResult> {
   const start = await usableCursor(path, cursor)
+  // The read ends where the file ended before it began, and the relay log is loaded only after:
+  // a program records a prompt before sending it, so every prompt this read takes was recorded
+  // before the log was read. A line written meanwhile is left for the next read.
+  const end = (await fs.stat(path)).size
   const read = new TranscriptRead(basename(path).replace(/\.jsonl$/, ''), start, opts)
-  for await (const raw of readLines(path, start.offset)) await read.line(raw)
+  for await (const raw of readLines(path, start.offset, end)) await read.line(raw)
   return read.finish(opts.forceClose === true)
 }

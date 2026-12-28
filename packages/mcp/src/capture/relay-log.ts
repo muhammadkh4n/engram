@@ -62,7 +62,12 @@ interface PromptRecord {
   session: string | null
 }
 
-const RECORD_START = `{"v":`
+/**
+ * The start of a record as a writer writes it, cut anywhere: JSON.stringify of a flat object whose
+ * values are numbers or strings with no quote or backslash (a version, an ISO time, a hash, a session
+ * or tool call id), so whole pairs, then at most part of one, and no closing brace.
+ */
+const CUT_SHORT_RECORD = /^\{(?:"[a-z0-9_]+":(?:\d+|"[^"\\]*"),)*(?:"[a-z0-9_]*(?:"(?::(?:\d+|"[^"\\]*"?)?)?)?)?$/
 
 /**
  * Whether a line that is not JSON is what a failed write leaves: nothing, or the start of a
@@ -72,7 +77,7 @@ const RECORD_START = `{"v":`
  */
 function isCutShortRecord(line: string): boolean {
   const text = line.trim()
-  return text === '' || text.startsWith(RECORD_START) || RECORD_START.startsWith(text)
+  return text === '' || CUT_SHORT_RECORD.test(text)
 }
 
 function parseJson(line: string): { value: unknown } | null {
@@ -84,19 +89,29 @@ function parseJson(line: string): { value: unknown } | null {
 }
 
 /**
- * Reads the log. A missing file means nothing was ever relayed. Any other read error, and a
- * record this version does not understand, throws: guessing would store a program's text as the
- * user's words for good. An empty line, or the start of a record that is not whole, is a write
- * that failed part-way, whose text was therefore never sent; any other line that is not JSON
- * throws too.
+ * Where a log comes from: this machine's own, whose absence means nothing was ever relayed, or
+ * one named for transcripts written elsewhere, which must exist.
  */
-export async function loadRelayLog(path: string): Promise<RelayLog> {
+export interface RelayLogSource {
+  path: string
+  mustExist: boolean
+}
+
+/**
+ * Reads the log. A missing file means nothing was ever relayed, unless the source must exist. Any
+ * other read error, and a record this version does not understand, throws: guessing would store a
+ * program's text as the user's words for good. An empty line, or the start of a record that is not
+ * whole, is a write that failed part-way, whose text was therefore never sent; any other line that
+ * is not JSON throws too.
+ */
+export async function loadRelayLog(path: string, opts: { mustExist?: boolean } = {}): Promise<RelayLog> {
   let content: string
   try {
     content = await fs.readFile(path, 'utf8')
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return NO_RELAYS
-    throw err
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    if (opts.mustExist) throw new RelayLogError(`relay log ${path} does not exist`)
+    return NO_RELAYS
   }
   const prompts = new Map<string, PromptRecord[]>()
   const forms = new Set<string>()

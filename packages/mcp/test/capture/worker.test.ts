@@ -245,6 +245,52 @@ describe('the sweep', () => {
     expect(read).toEqual(ids.map((_, i) => i < SWEEP_MAX_FILES))
   })
 
+  it('reads 20 files that can be read past newer ones that cannot, and names each one that failed', async () => {
+    const now = Date.now()
+    setSince(now - 3_600_000)
+    const bg = { extra: { entrypoint: 'cli', sessionKind: 'bg' } }
+    const broken = Array.from({ length: 3 }, (_, i) => `0000000${i}-0000-4000-8000-000000006200`)
+    broken.forEach((id, i) => touch(writeTranscript(dir(), id, [humanPrompt(uuid(1), at(1), 'run the report', bg)]), now - (i + 1) * 1000))
+    const ids = Array.from({ length: SWEEP_MAX_FILES + 1 }, (_, i) => `00000000-0000-4000-8000-0000000063${String(i).padStart(2, '0')}`)
+    ids.forEach((id, i) => touch(sessionTranscript(dir(), id), now - (i + 10) * 1000))
+    mkdirSync(join(home, '.engram'), { recursive: true })
+    writeFileSync(relayLogPath(env), `${JSON.stringify({ v: 9, at: AT, form: 'toolu_1' })}\n`)
+
+    const counts = await sweepTranscripts(dir(), env, now)
+
+    const read = await Promise.all(ids.map(async (id) => (await loadCursor(cursorRoot(env), id)) !== null))
+    expect(read).toEqual(ids.map((_, i) => i < SWEEP_MAX_FILES))
+    expect(counts?.failed).toEqual(broken.map((id) => `${id.slice(0, 8)}:RelayLogError`))
+  })
+
+  it('reads past any number of files that cannot be read, naming the first 20 and counting the rest', async () => {
+    const now = Date.now()
+    setSince(now - 3_600_000)
+    const bg = { extra: { entrypoint: 'cli', sessionKind: 'bg' } }
+    const broken = Array.from({ length: SWEEP_MAX_FILES + 2 }, (_, i) => `00000000-0000-4000-8000-0000000064${String(i).padStart(2, '0')}`)
+    broken.forEach((id, i) => touch(writeTranscript(dir(), id, [humanPrompt(uuid(1), at(1), 'run the report', bg)]), now - (i + 1) * 1000))
+    touch(sessionTranscript(dir(), OTHER), now - 60_000)
+    mkdirSync(join(home, '.engram'), { recursive: true })
+    writeFileSync(relayLogPath(env), `${JSON.stringify({ v: 9, at: AT, form: 'toolu_1' })}\n`)
+
+    const counts = await sweepTranscripts(dir(), env, now)
+
+    expect(counts?.failed).toHaveLength(SWEEP_MAX_FILES)
+    expect(counts?.failedMore).toBe(2)
+    expect(await loadCursor(cursorRoot(env), OTHER)).not.toBeNull()
+  })
+
+  it('starts no read once its deadline has passed', async () => {
+    const now = Date.now()
+    setSince(now - 3_600_000)
+    touch(sessionTranscript(dir(), OTHER), now - 1000)
+
+    const counts = await sweepTranscripts(dir(), env, now, Date.now() - 1)
+
+    expect(counts).toMatchObject({ events: 0, failed: [], notReached: 1 })
+    expect(await loadCursor(cursorRoot(env), OTHER)).toBeNull()
+  })
+
   it('skips a file its cursor has read to the end', async () => {
     const now = Date.now()
     setSince(now - 3_600_000)

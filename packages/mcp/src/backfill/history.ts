@@ -14,6 +14,11 @@
  * and nothing for a bang command, whose transcript line live capture drops
  * as CLI text. The event uuid derives from the entry, so a rerun is a
  * duplicate the route drops.
+ *
+ * The file does not say which entries a program sent: a background session's
+ * prompts are there beside what the user typed. Each entry is checked against
+ * the relay log of the machine that wrote the file, and one that matches is
+ * marked `relayed_by`, so it is stored as the assistant's text.
  */
 
 import { existsSync, promises as fs } from 'node:fs'
@@ -21,9 +26,10 @@ import { dirname, join } from 'node:path'
 import type { CaptureEventOf, UserPromptPayload } from '../capture-events/contract.js'
 import { eventUuidFromParts } from '../capture/event-uuid.js'
 import type { CaptureEvent, EventProject } from '../capture/events.js'
+import { loadRelayLog, type RelayLog, type RelayLogSource } from '../capture/relay-log.js'
 import type { ProjectResolver } from './project-resolver.js'
 import { countPrepared, emptyTally, prepareEvents, sendSession, type SendTally, type SendTarget } from './send.js'
-import { listTranscriptFiles } from './transcripts.js'
+import { LIVE_CAPTURE_WINDOW_MS, listTranscriptFiles } from './transcripts.js'
 
 type Env = Record<string, string | undefined>
 
@@ -44,16 +50,24 @@ export interface HistoryCounts {
   bang: number
   /** Lines that are not a history entry: not JSON, or no text or timestamp. */
   invalid: number
+  /** Entries from the last hour, left to live capture: their session's transcript may not exist yet. */
+  recent: number
   /** Events built to send. */
   sent: number
+  /** Of those, the ones the relay log says a program sent. */
+  relayed: number
 }
 
 export interface ReadHistoryOptions {
   historyFile: string
   projectsDir: string
   resolver: ProjectResolver
+  /** The relay log of the machine that wrote the history file. */
+  relayLog: RelayLogSource
   /** Where pastes stored only by hash live; `<history file dir>/paste-cache` by default. */
   pasteCacheDir?: string
+  /** When the read runs; entries within LIVE_CAPTURE_WINDOW_MS of it are left. Now by default. */
+  readAt?: Date
 }
 
 export interface HistoryRead {
@@ -147,19 +161,23 @@ async function entryEvent(
   entry: HistoryEntry,
   line: number,
   opts: ReadHistoryOptions & { pasteCacheDir: string },
+  relays: RelayLog,
 ): Promise<CaptureEventOf<'user_prompt'>> {
   const expanded = await expandPastes(entry, opts.pasteCacheDir)
   const project = projectBlock(entry, opts.resolver)
+  const sessionId = sessionIdOf(entry, project)
+  const occurredAt = new Date(entry.timestamp).toISOString()
   const payload: UserPromptPayload = {
     text: asTypedCommand(expanded.text),
     transcript_line: null,
     origin: { type: 'history', timestamp_ms: entry.timestamp, line, paste_missing: expanded.missing },
+    ...(relays.hasPrompt(expanded.text, occurredAt, sessionId) ? { relayed_by: 'relay-log' as const } : {}),
   }
   return {
-    session_id: sessionIdOf(entry, project),
+    session_id: sessionId,
     event_uuid: eventUuidFromParts('history', String(entry.timestamp), entry.display),
     type: 'user_prompt',
-    occurred_at: new Date(entry.timestamp).toISOString(),
+    occurred_at: occurredAt,
     cwd: entry.project,
     project,
     plan_dirs: [],
@@ -178,10 +196,14 @@ async function coveredSessions(projectsDir: string): Promise<Set<string>> {
 /** Every event the history file yields for sessions without a transcript, in file order. */
 export async function readHistoryEvents(opts: ReadHistoryOptions): Promise<HistoryRead> {
   const resolved = { ...opts, pasteCacheDir: opts.pasteCacheDir ?? join(dirname(opts.historyFile), 'paste-cache') }
+  const now = (opts.readAt ?? new Date()).getTime()
   const covered = await coveredSessions(opts.projectsDir)
-  const counts: HistoryCounts = { read: 0, covered: 0, slash: 0, bang: 0, invalid: 0, sent: 0 }
-  const events: Array<CaptureEventOf<'user_prompt'>> = []
   const lines = (await fs.readFile(opts.historyFile, 'utf8')).split('\n')
+  // Loaded after the history is read: a program records a prompt before it sends it, so every
+  // entry already read has its record in the log.
+  const relays = await loadRelayLog(opts.relayLog.path, { mustExist: opts.relayLog.mustExist })
+  const counts: HistoryCounts = { read: 0, covered: 0, slash: 0, bang: 0, invalid: 0, recent: 0, sent: 0, relayed: 0 }
+  const events: Array<CaptureEventOf<'user_prompt'>> = []
   for (const [index, text] of lines.entries()) {
     if (text.trim().length === 0) continue
     counts.read++
@@ -194,13 +216,19 @@ export async function readHistoryEvents(opts: ReadHistoryOptions): Promise<Histo
       counts.covered++
       continue
     }
+    if (now - entry.timestamp < LIVE_CAPTURE_WINDOW_MS) {
+      counts.recent++
+      continue
+    }
     if (entry.display.startsWith(BANG_PREFIX)) {
       counts.bang++
       continue
     }
     if (SLASH_COMMAND_RE.test(entry.display)) counts.slash++
-    events.push(await entryEvent(entry, index + 1, resolved))
+    const event = await entryEvent(entry, index + 1, resolved, relays)
+    events.push(event)
     counts.sent++
+    if (event.payload.relayed_by !== undefined) counts.relayed++
   }
   return { events, counts }
 }
@@ -240,7 +268,7 @@ function bySession(events: readonly CaptureEvent[]): Map<string, CaptureEvent[]>
 export async function runHistory(opts: HistoryOptions): Promise<HistorySummary> {
   const now = opts.now ?? (() => new Date())
   const log = opts.log ?? (() => {})
-  const read = await readHistoryEvents(opts)
+  const read = await readHistoryEvents({ ...opts, readAt: now() })
   const summary: HistorySummary = {
     command: 'history',
     apply: opts.send !== undefined,

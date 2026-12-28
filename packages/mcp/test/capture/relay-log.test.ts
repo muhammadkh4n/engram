@@ -44,6 +44,10 @@ describe('loadRelayLog', () => {
     expect(log.hasForm('toolu_1')).toBe(false)
   })
 
+  it('refuses a missing log that was named for transcripts from elsewhere, so none is taken for an empty one', async () => {
+    await expect(loadRelayLog(relayLogPath(env), { mustExist: true })).rejects.toMatchObject({ name: 'RelayLogError' })
+  })
+
   it('matches a prompt by its text, whitespace aside, from its record until ten minutes later', async () => {
     write(prompt('run the\ntests '))
     const log = await loadRelayLog(relayLogPath(env))
@@ -73,7 +77,7 @@ describe('loadRelayLog', () => {
     expect(log.hasForm('toolu_2')).toBe(false)
   })
 
-  it.each(['{"v":1,"at":"2026-10', '{"v', '', '   '])(
+  it.each(['{"v":1,"at":"2026-10', '{"v', '{', '{"v":1,', '{"v":1,"at":"2026-10-05T10:00:00.000Z","text_sha256":"ab', '{"v":1,"form":"toolu_1"', '', '   '])(
     'skips a line a failed write cut short, %j, whose text was never sent',
     async (torn) => {
       write(torn, prompt('go'))
@@ -81,7 +85,14 @@ describe('loadRelayLog', () => {
     },
   )
 
-  it.each(['garbage', '}{', '"v":1,"at":"2026-10-05T10:00:00.000Z","form":"x"}'])(
+  it.each([
+    'garbage',
+    '}{',
+    '"v":1,"at":"2026-10-05T10:00:00.000Z","form":"x"}',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z","form":"toolu_1",}',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z"}{"v":1',
+    '{"v": 1, "form": "x"',
+  ])(
     'refuses a line no writer of the log leaves, %j, as it may hide a record',
     async (junk) => {
       write(prompt('go'), junk)
