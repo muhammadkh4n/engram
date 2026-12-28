@@ -201,7 +201,10 @@ async function fileEvents(
   })
   const ends = await firstAndLastEntries(file.path, read.cursor.offset)
   const events: CaptureEvent[] = []
-  if (ends !== null && cursor === null) events.push(sessionMarker('session_start', file.sessionId, ends.first, [], projectFor))
+  // From the file's start, not only without a cursor: a first read that found nothing but a line
+  // still being written saves a cursor at 0 and sends no start, which a later read then owes.
+  const fromStart = (cursor?.offset ?? 0) === 0
+  if (ends !== null && fromStart) events.push(sessionMarker('session_start', file.sessionId, ends.first, [], projectFor))
   events.push(...(read.events as CaptureEvent[]))
   const consumed = read.cursor.offset > (cursor?.offset ?? 0)
   // The size now, not the listing's: a line written while the file was read is a tail the next run

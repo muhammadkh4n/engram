@@ -116,6 +116,11 @@ describe('loadRelayLog', () => {
     '{"v":1,"text":"run the tests"',
     '{"v":1.5,',
     '{"v":-1,',
+    '{"v":1,"v":1,"v":1,',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z","a',
+    '{"v":1,"form":"toolu_1","text_sha256":"ab',
+    '{"v":1,"form":"toolu_1","s',
+    '{"v":1,"text_sha256":"ab","form"',
   ])(
     'refuses a line no writer of the log leaves, %j, as it may hide a record',
     async (junk) => {

@@ -393,6 +393,30 @@ describe('engram-backfill transcripts', () => {
     ])
   })
 
+  it('starts a session whose first read found only a line still being written', async () => {
+    const opts = { cwd: GONE_CWD }
+    const path = join(sessionDir, `${SESSION}.jsonl`)
+    const line = (e: object): string => JSON.stringify({ sessionId: SESSION, ...e })
+    const age = (): void => {
+      const aged = (Date.now() - 2 * HOUR_MS) / 1000
+      utimesSync(path, aged, aged)
+    }
+    writeFileSync(path, line(humanPrompt(uuid(1), at(0), 'Rename the login form fields for TST-1', opts)))
+    age()
+
+    const first = await backfill('--apply')
+
+    expect(first.code).toBe(0)
+    expect(sentEvents()).toEqual([])
+
+    appendFileSync(path, `\n${line(assistantText(uuid(2), at(5), 'Renamed both fields.', opts))}\n${line(turnEnd(uuid(3), at(6), opts))}\n`)
+    age()
+    const second = await backfill('--apply')
+
+    expect(second.code).toBe(0)
+    expect(sentEvents().map((e) => e.type)).toEqual(['session_start', 'user_prompt', 'assistant_turn', 'session_end'])
+  })
+
   it('keeps the cursor when the server does not acknowledge', async () => {
     writeSession(sessionDir, SESSION)
     stub.reply = { status: 503, body: { error: 'unavailable' } }

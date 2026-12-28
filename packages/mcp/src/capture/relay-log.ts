@@ -93,15 +93,44 @@ const CUT_SHORT_RECORD = new RegExp(
     `(?:${FIELD_ENTRIES.map(([k, t]) => cutPair(k, t)).join('|')})?$`,
 )
 
+const FIELD_NAMES = Object.keys(RECORD_FIELDS)
+
+/** One whole pair at the start of the text, the field it names captured. */
+const LEADING_PAIR = new RegExp(`^"(${FIELD_NAMES.join('|')})":(?:${NUMBER}|${STRING}),`)
+
 /**
- * Whether a line that is not JSON is what a failed write leaves: nothing, or the start of a
+ * The fields a line that matched CUT_SHORT_RECORD names: those of its whole pairs, then that of
+ * the pair it was cut in, when enough of its key is left to tell. No two fields share a first
+ * letter, so one letter tells.
+ */
+function namedFields(text: string): string[] {
+  const fields: string[] = []
+  let rest = text.slice(1)
+  for (let pair = LEADING_PAIR.exec(rest); pair !== null; pair = LEADING_PAIR.exec(rest)) {
+    fields.push(pair[1])
+    rest = rest.slice(pair[0].length)
+  }
+  const cutKey = /^"([a-z0-9_]*)/.exec(rest)?.[1] ?? ''
+  const cutField = cutKey === '' ? undefined : FIELD_NAMES.find((name) => name.startsWith(cutKey))
+  return cutField === undefined ? fields : [...fields, cutField]
+}
+
+/** Whether the fields fit one record: each at most once, and a form's never with a prompt's. */
+function fitsOneRecord(fields: string[]): boolean {
+  const named = new Set(fields)
+  const mixed = named.has('form') && (named.has('text_sha256') || named.has('session'))
+  return named.size === fields.length && !mixed
+}
+
+/**
+ * Whether a line that is not JSON is what a failed write leaves: nothing, or the start of one
  * record. A writer starts each record on a line of its own and sends nothing when its write
  * fails, so such a line held no text that was sent. Any other line came from elsewhere and may
  * hide a record.
  */
 function isCutShortRecord(line: string): boolean {
   const text = line.trim()
-  return text === '' || CUT_SHORT_RECORD.test(text)
+  return text === '' || (CUT_SHORT_RECORD.test(text) && fitsOneRecord(namedFields(text)))
 }
 
 function parseJson(line: string): { value: unknown } | null {
