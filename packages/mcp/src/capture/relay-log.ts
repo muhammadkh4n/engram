@@ -63,11 +63,35 @@ interface PromptRecord {
 }
 
 /**
- * The start of a record as a writer writes it, cut anywhere: JSON.stringify of a flat object whose
- * values are numbers or strings with no quote or backslash (a version, an ISO time, a hash, a session
- * or tool call id), so whole pairs, then at most part of one, and no closing brace.
+ * The fields a writer writes, each with the JSON.stringify form of its value: the version is a
+ * number, and the time, hash, session and tool call id are strings with no quote or backslash.
  */
-const CUT_SHORT_RECORD = /^\{(?:"[a-z0-9_]+":(?:\d+|"[^"\\]*"),)*(?:"[a-z0-9_]*(?:"(?::(?:\d+|"[^"\\]*"?)?)?)?)?$/
+const RECORD_FIELDS = { v: 'number', at: 'string', form: 'string', text_sha256: 'string', session: 'string' } as const
+
+const NUMBER = '(?:0|[1-9]\\d*)'
+const STRING = '"[^"\\\\]*"'
+
+/** A whole `"key":value` pair of one field. */
+const wholePair = (key: string, type: 'number' | 'string'): string => `"${key}":${type === 'number' ? NUMBER : STRING}`
+
+/** A pair of one field cut anywhere after its opening quote: part of the key, or the key and part of its value. */
+function cutPair(key: string, type: 'number' | 'string'): string {
+  const keyParts = Array.from({ length: key.length }, (_, n) => key.slice(0, n)).join('|')
+  const value = type === 'number' ? `${NUMBER}?` : '(?:"[^"\\\\]*"?)?'
+  return `"(?:(?:${keyParts})|${key}(?:"(?::${value})?)?)`
+}
+
+const FIELD_ENTRIES = Object.entries(RECORD_FIELDS)
+
+/**
+ * The start of a record as a writer writes it, cut anywhere: whole pairs of the writer's fields,
+ * in any order, then at most part of one, and no closing brace. A key it does not write, or a value
+ * of another type or form, such as a number with a leading zero, makes a line no failed write leaves.
+ */
+const CUT_SHORT_RECORD = new RegExp(
+  `^\\{(?:(?:${FIELD_ENTRIES.map(([k, t]) => wholePair(k, t)).join('|')}),)*` +
+    `(?:${FIELD_ENTRIES.map(([k, t]) => cutPair(k, t)).join('|')})?$`,
+)
 
 /**
  * Whether a line that is not JSON is what a failed write leaves: nothing, or the start of a
