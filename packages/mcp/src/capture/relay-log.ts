@@ -62,6 +62,19 @@ interface PromptRecord {
   session: string | null
 }
 
+const RECORD_START = `{"v":`
+
+/**
+ * Whether a line that is not JSON is what a failed write leaves: nothing, or the start of a
+ * record. A writer starts each record on a line of its own and sends nothing when its write
+ * fails, so such a line held no text that was sent. Any other line came from elsewhere and may
+ * hide a record.
+ */
+function isCutShortRecord(line: string): boolean {
+  const text = line.trim()
+  return text === '' || text.startsWith(RECORD_START) || RECORD_START.startsWith(text)
+}
+
 function parseJson(line: string): { value: unknown } | null {
   try {
     return { value: JSON.parse(line) }
@@ -73,8 +86,9 @@ function parseJson(line: string): { value: unknown } | null {
 /**
  * Reads the log. A missing file means nothing was ever relayed. Any other read error, and a
  * record this version does not understand, throws: guessing would store a program's text as the
- * user's words for good. A line that is not JSON is a write that failed part-way, whose text
- * was therefore never sent.
+ * user's words for good. An empty line, or the start of a record that is not whole, is a write
+ * that failed part-way, whose text was therefore never sent; any other line that is not JSON
+ * throws too.
  */
 export async function loadRelayLog(path: string): Promise<RelayLog> {
   let content: string
@@ -88,7 +102,8 @@ export async function loadRelayLog(path: string): Promise<RelayLog> {
   const forms = new Set<string>()
   for (const [index, line] of content.split('\n').entries()) {
     const parsed = parseJson(line)
-    if (parsed === null) continue
+    if (parsed === null && isCutShortRecord(line)) continue
+    if (parsed === null) throw new RelayLogError(`relay log line ${index + 1} is not a record this version reads`)
     const record = (parsed.value ?? {}) as Record<string, unknown>
     const at = typeof record.at === 'string' ? Date.parse(record.at) : Number.NaN
     const known = record.v === RECORD_VERSION && !Number.isNaN(at)

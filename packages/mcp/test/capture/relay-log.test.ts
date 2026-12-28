@@ -73,10 +73,23 @@ describe('loadRelayLog', () => {
     expect(log.hasForm('toolu_2')).toBe(false)
   })
 
-  it('skips a line cut short by a failed write, whose text was never sent', async () => {
-    write('{"v":1,"at":"2026-10', prompt('go'))
-    expect((await loadRelayLog(relayLogPath(env))).hasPrompt('go', SENT, SESSION)).toBe(true)
-  })
+  it.each(['{"v":1,"at":"2026-10', '{"v', '', '   '])(
+    'skips a line a failed write cut short, %j, whose text was never sent',
+    async (torn) => {
+      write(torn, prompt('go'))
+      expect((await loadRelayLog(relayLogPath(env))).hasPrompt('go', SENT, SESSION)).toBe(true)
+    },
+  )
+
+  it.each(['garbage', '}{', '"v":1,"at":"2026-10-05T10:00:00.000Z","form":"x"}'])(
+    'refuses a line no writer of the log leaves, %j, as it may hide a record',
+    async (junk) => {
+      write(prompt('go'), junk)
+      const refused = loadRelayLog(relayLogPath(env))
+      await expect(refused).rejects.toThrow('relay log line 2 is not a record this version reads')
+      await expect(refused).rejects.toMatchObject({ name: 'RelayLogError' })
+    },
+  )
 
   it.each([
     ['a later version', { v: 2, at: SENT, form: 'x' }],
