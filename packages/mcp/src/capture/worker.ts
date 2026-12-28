@@ -69,7 +69,7 @@ interface Counts {
  * A sweep's counts, and the transcripts it could not read, each as the first characters of its
  * session id and the error's code or name: one such file must not keep the sweep from the rest.
  */
-interface SweepCounts extends Counts {
+export interface SweepCounts extends Counts {
   failed: string[]
   /** Transcripts that failed past the first SWEEP_MAX_FILES, counted but not named. */
   failedMore: number
@@ -289,6 +289,18 @@ export async function sweepTranscripts(
 }
 
 /**
+ * The worker log's entries for a sweep: each file that failed, a count of those past the ones
+ * named, and a count of those the deadline left unread.
+ */
+export function sweepFailures(counts: SweepCounts): string[] {
+  return [
+    ...counts.failed.map((failed) => `sweep:${failed}`),
+    ...(counts.failedMore > 0 ? [`sweep:+${counts.failedMore}`] : []),
+    ...(counts.notReached > 0 ? [`sweep:deadline:${counts.notReached}`] : []),
+  ]
+}
+
+/**
  * The directory session-start sweeps: that of the hook's `transcript_path`
  * whether or not the file exists yet (Claude Code writes it at the session's
  * first message), else that of the file found by session id, else null.
@@ -338,9 +350,7 @@ export async function runWorker(kind: WorkerKind, input: ForwardedInput, env: En
         await step('sweep', async () => {
           const counts = await sweepTranscripts(dir, env, Date.now(), started + SWEEP_BUDGET_MS)
           if (counts === null) noSweepDirectory = true
-          for (const failed of counts?.failed ?? []) failures.push(`sweep:${failed}`)
-          if (counts !== null && counts.failedMore > 0) failures.push(`sweep:+${counts.failedMore}`)
-          if (counts !== null && counts.notReached > 0) failures.push(`sweep:deadline:${counts.notReached}`)
+          if (counts !== null) failures.push(...sweepFailures(counts))
           return counts ?? undefined
         })
     }

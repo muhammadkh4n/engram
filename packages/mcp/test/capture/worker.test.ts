@@ -14,7 +14,7 @@ import { HOOK_AT_ENV, HOOK_INPUT_ENV } from '../../src/capture/hook-input.js'
 import { relayLogPath } from '../../src/capture/relay-log.js'
 import { spoolRoot } from '../../src/capture/spool.js'
 import { cursorRoot, emptyCursor, loadCursor, saveCursor } from '../../src/capture/transcript-cursor.js'
-import { runWorker, sweepTranscripts, SWEEP_IDLE_MS, SWEEP_MAX_FILES, workerLogLine } from '../../src/capture/worker.js'
+import { runWorker, sweepFailures, sweepTranscripts, SWEEP_IDLE_MS, SWEEP_MAX_FILES, workerLogLine } from '../../src/capture/worker.js'
 import { runDrainCli } from '../../src/capture/drain-cli.js'
 import { startCaptureStub } from './stub-server.js'
 import { assistantText, at, humanPrompt, turnEnd, uuid, writeTranscript } from './transcripts.js'
@@ -277,6 +277,7 @@ describe('the sweep', () => {
 
     expect(counts?.failed).toHaveLength(SWEEP_MAX_FILES)
     expect(counts?.failedMore).toBe(2)
+    expect(sweepFailures(counts!).slice(-1)).toEqual(['sweep:+2'])
     expect(await loadCursor(cursorRoot(env), OTHER)).not.toBeNull()
   })
 
@@ -288,6 +289,7 @@ describe('the sweep', () => {
     const counts = await sweepTranscripts(dir(), env, now, Date.now() - 1)
 
     expect(counts).toMatchObject({ events: 0, failed: [], notReached: 1 })
+    expect(sweepFailures(counts!)).toEqual(['sweep:deadline:1'])
     expect(await loadCursor(cursorRoot(env), OTHER)).toBeNull()
   })
 
