@@ -63,21 +63,74 @@ interface PromptRecord {
 }
 
 /**
- * The start of a record as a writer writes it, cut anywhere: JSON.stringify of a flat object whose
- * values are numbers or strings with no quote or backslash (a version, an ISO time, a hash, a session
- * or tool call id), so whole pairs, then at most part of one, and no closing brace.
+ * The fields a writer writes, each with the JSON.stringify form of its value: the version is a
+ * number, and the time, hash, session and tool call id are strings with no quote or backslash.
  */
-const CUT_SHORT_RECORD = /^\{(?:"[a-z0-9_]+":(?:\d+|"[^"\\]*"),)*(?:"[a-z0-9_]*(?:"(?::(?:\d+|"[^"\\]*"?)?)?)?)?$/
+const RECORD_FIELDS = { v: 'number', at: 'string', form: 'string', text_sha256: 'string', session: 'string' } as const
+
+const NUMBER = '(?:0|[1-9]\\d*)'
+const STRING = '"[^"\\\\]*"'
+
+/** A whole `"key":value` pair of one field. */
+const wholePair = (key: string, type: 'number' | 'string'): string => `"${key}":${type === 'number' ? NUMBER : STRING}`
+
+/** A pair of one field cut anywhere after its opening quote: part of the key, or the key and part of its value. */
+function cutPair(key: string, type: 'number' | 'string'): string {
+  const keyParts = Array.from({ length: key.length }, (_, n) => key.slice(0, n)).join('|')
+  const value = type === 'number' ? `${NUMBER}?` : '(?:"[^"\\\\]*"?)?'
+  return `"(?:(?:${keyParts})|${key}(?:"(?::${value})?)?)`
+}
+
+const FIELD_ENTRIES = Object.entries(RECORD_FIELDS)
 
 /**
- * Whether a line that is not JSON is what a failed write leaves: nothing, or the start of a
+ * The start of a record as a writer writes it, cut anywhere: whole pairs of the writer's fields,
+ * in any order, then at most part of one, and no closing brace. A key it does not write, or a value
+ * of another type or form, such as a number with a leading zero, makes a line no failed write leaves.
+ */
+const CUT_SHORT_RECORD = new RegExp(
+  `^\\{(?:(?:${FIELD_ENTRIES.map(([k, t]) => wholePair(k, t)).join('|')}),)*` +
+    `(?:${FIELD_ENTRIES.map(([k, t]) => cutPair(k, t)).join('|')})?$`,
+)
+
+const FIELD_NAMES = Object.keys(RECORD_FIELDS)
+
+/** One whole pair at the start of the text, the field it names captured. */
+const LEADING_PAIR = new RegExp(`^"(${FIELD_NAMES.join('|')})":(?:${NUMBER}|${STRING}),`)
+
+/**
+ * The fields a line that matched CUT_SHORT_RECORD names: those of its whole pairs, then that of
+ * the pair it was cut in, when enough of its key is left to tell. No two fields share a first
+ * letter, so one letter tells.
+ */
+function namedFields(text: string): string[] {
+  const fields: string[] = []
+  let rest = text.slice(1)
+  for (let pair = LEADING_PAIR.exec(rest); pair !== null; pair = LEADING_PAIR.exec(rest)) {
+    fields.push(pair[1])
+    rest = rest.slice(pair[0].length)
+  }
+  const cutKey = /^"([a-z0-9_]*)/.exec(rest)?.[1] ?? ''
+  const cutField = cutKey === '' ? undefined : FIELD_NAMES.find((name) => name.startsWith(cutKey))
+  return cutField === undefined ? fields : [...fields, cutField]
+}
+
+/** Whether the fields fit one record: each at most once, and a form's never with a prompt's. */
+function fitsOneRecord(fields: string[]): boolean {
+  const named = new Set(fields)
+  const mixed = named.has('form') && (named.has('text_sha256') || named.has('session'))
+  return named.size === fields.length && !mixed
+}
+
+/**
+ * Whether a line that is not JSON is what a failed write leaves: nothing, or the start of one
  * record. A writer starts each record on a line of its own and sends nothing when its write
  * fails, so such a line held no text that was sent. Any other line came from elsewhere and may
  * hide a record.
  */
 function isCutShortRecord(line: string): boolean {
   const text = line.trim()
-  return text === '' || CUT_SHORT_RECORD.test(text)
+  return text === '' || (CUT_SHORT_RECORD.test(text) && fitsOneRecord(namedFields(text)))
 }
 
 function parseJson(line: string): { value: unknown } | null {

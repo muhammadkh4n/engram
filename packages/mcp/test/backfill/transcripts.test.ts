@@ -1,10 +1,15 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runBackfillCli } from '../../src/backfill/engram-backfill-cli.js'
+import { createProjectResolver, loadResolverRegistry, type ProjectResolver } from '../../src/backfill/project-resolver.js'
+import { BACKFILL_CLIENT_NAME } from '../../src/backfill/send.js'
+import { backfillPaths, openStateDir } from '../../src/backfill/state.js'
+import { runTranscripts } from '../../src/backfill/transcripts.js'
+import { captureEventsEndpoint } from '../../src/capture/endpoint.js'
 import { drainSpool } from '../../src/capture/spool-drain.js'
-import { relayTextHash } from '../../src/capture/relay-log.js'
+import { relayLogPath, relayTextHash } from '../../src/capture/relay-log.js'
 import { spoolTranscript } from '../../src/capture/spool-transcript.js'
 import { type CaptureStub, type CaptureStubReply, type CaptureStubRequest, startCaptureStub } from '../capture/stub-server.js'
 import { assistantText, at, humanPrompt, turnEnd, uuid, writeTranscript } from '../capture/transcripts.js'
@@ -342,6 +347,74 @@ describe('engram-backfill transcripts', () => {
 
     expect(stub.received).toHaveLength(0)
     expect(JSON.parse(run.out).files).toMatchObject({ found: 1, read: 0, skipped_recent: 1 })
+  })
+
+  it('ends a session only past what a read consumed, leaving a turn written during the read for the next run', async () => {
+    const path = writeSession(sessionDir, SESSION)
+    const opts = { cwd: GONE_CWD }
+    const tail = [
+      humanPrompt(uuid(7), at(120), 'One more field: the remember-me box', opts),
+      assistantText(uuid(8), at(125), 'Renamed it too.', opts),
+      turnEnd(uuid(9), at(126), opts),
+    ]
+    const env = { HOME: home }
+    const registry = loadResolverRegistry(registryFile, env)
+    const resolve = createProjectResolver({ registry, overrides: new Map() }, env)
+    let appended = false
+    // The reader resolves the gone working directory while it reads, after it fixed where the read ends.
+    const resolver: ProjectResolver = (raw) => {
+      if (!appended) {
+        appended = true
+        appendFileSync(path, tail.map((e) => `${JSON.stringify({ sessionId: SESSION, ...e })}\n`).join(''))
+      }
+      return resolve(raw)
+    }
+    const paths = backfillPaths(stateDir)
+    const endpoint = captureEventsEndpoint(stub.url)
+    await openStateDir(paths, endpoint)
+    const send = { env, spool: paths.spool, endpoint, tokenFile, client: { name: BACKFILL_CLIENT_NAME, version: 'test' } }
+    const run = () =>
+      runTranscripts({ env, projectsDir, relayLog: { path: relayLogPath(env), mustExist: false }, registry, resolver, paths, send })
+
+    await run()
+
+    expect(appended).toBe(true)
+    expect(sentEvents().map((e) => e.type)).toEqual(['session_start', 'user_prompt', 'assistant_turn', 'user_prompt', 'assistant_turn'])
+
+    const aged = (Date.now() - 2 * HOUR_MS) / 1000
+    utimesSync(path, aged, aged)
+    await run()
+
+    expect(sentEvents().filter((e) => e.type === 'session_end').map((e) => e.occurred_at)).toEqual([at(126)])
+    expect(sentEvents().filter((e) => e.type === 'user_prompt').map((e) => (e.payload as { text: string }).text)).toEqual([
+      'Rename the login form fields for TST-1',
+      'ok',
+      'One more field: the remember-me box',
+    ])
+  })
+
+  it('starts a session whose first read found only a line still being written', async () => {
+    const opts = { cwd: GONE_CWD }
+    const path = join(sessionDir, `${SESSION}.jsonl`)
+    const line = (e: object): string => JSON.stringify({ sessionId: SESSION, ...e })
+    const age = (): void => {
+      const aged = (Date.now() - 2 * HOUR_MS) / 1000
+      utimesSync(path, aged, aged)
+    }
+    writeFileSync(path, line(humanPrompt(uuid(1), at(0), 'Rename the login form fields for TST-1', opts)))
+    age()
+
+    const first = await backfill('--apply')
+
+    expect(first.code).toBe(0)
+    expect(sentEvents()).toEqual([])
+
+    appendFileSync(path, `\n${line(assistantText(uuid(2), at(5), 'Renamed both fields.', opts))}\n${line(turnEnd(uuid(3), at(6), opts))}\n`)
+    age()
+    const second = await backfill('--apply')
+
+    expect(second.code).toBe(0)
+    expect(sentEvents().map((e) => e.type)).toEqual(['session_start', 'user_prompt', 'assistant_turn', 'session_end'])
   })
 
   it('keeps the cursor when the server does not acknowledge', async () => {

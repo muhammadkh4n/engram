@@ -77,7 +77,22 @@ describe('loadRelayLog', () => {
     expect(log.hasForm('toolu_2')).toBe(false)
   })
 
-  it.each(['{"v":1,"at":"2026-10', '{"v', '{', '{"v":1,', '{"v":1,"at":"2026-10-05T10:00:00.000Z","text_sha256":"ab', '{"v":1,"form":"toolu_1"', '', '   '])(
+  it.each([
+    '{"v":1,"at":"2026-10',
+    '{"v',
+    '{',
+    '{"',
+    '{"v":1,',
+    '{"v":',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z","text_sha256":"ab',
+    '{"v":1,"form":"toolu_1"',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z","text_sha256":"ab","sess',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z","text_sha256":"ab","session":"0000',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z","form"',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z","form":',
+    '',
+    '   ',
+  ])(
     'skips a line a failed write cut short, %j, whose text was never sent',
     async (torn) => {
       write(torn, prompt('go'))
@@ -92,6 +107,20 @@ describe('loadRelayLog', () => {
     '{"v":1,"at":"2026-10-05T10:00:00.000Z","form":"toolu_1",}',
     '{"v":1,"at":"2026-10-05T10:00:00.000Z"}{"v":1',
     '{"v": 1, "form": "x"',
+    '{"v":01,"at":"2026-10-05T10:00:00.000Z","text_sha256":"abc"',
+    '{"v":01',
+    '{"v":"x',
+    '{"zz',
+    '{"zz":1,',
+    '{"v":1,"at":2026',
+    '{"v":1,"text":"run the tests"',
+    '{"v":1.5,',
+    '{"v":-1,',
+    '{"v":1,"v":1,"v":1,',
+    '{"v":1,"at":"2026-10-05T10:00:00.000Z","a',
+    '{"v":1,"form":"toolu_1","text_sha256":"ab',
+    '{"v":1,"form":"toolu_1","s',
+    '{"v":1,"text_sha256":"ab","form"',
   ])(
     'refuses a line no writer of the log leaves, %j, as it may hide a record',
     async (junk) => {
